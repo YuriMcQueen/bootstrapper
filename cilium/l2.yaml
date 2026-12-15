@@ -1,0 +1,40 @@
+# Cilium L2 announcements + LoadBalancer IP pool (phase 15, cilium mode).
+# Rendered by scripts/ensure-cilium.sh with:
+#   LB_POOL_NAME LB_POOL_START LB_POOL_STOP LB_ANNOUNCE_INTERFACE
+#
+# The pool is the address space Cilium's LB IPAM may assign to LoadBalancer
+# Services; a Gateway pins one of them through spec.addresses (the GitLab chart
+# sets it to GATEWAY_LB_IP). The announcement policy makes the node answer ARP
+# for those addresses on the LAN interface, so they behave like extra IPs on the
+# box: every Gateway gets its own address and all of them can bind port 80,
+# which is impossible with k3s ServiceLB (one hostPort 80 per node).
+#
+# The block is a start/stop *range*: cidr and start/stop in the same item are
+# two different block types, and mixing them makes Cilium ignore the range and
+# announce the whole CIDR (down to its network address).
+#
+# Both resources are cluster-scoped and created outside the cilium helm
+# release, so bootstrap.sh --uninstall deletes them explicitly.
+apiVersion: cilium.io/v2
+kind: CiliumLoadBalancerIPPool
+metadata:
+  name: ${LB_POOL_NAME}
+spec:
+  blocks:
+    - start: "${LB_POOL_START}"
+      stop: "${LB_POOL_STOP}"
+---
+apiVersion: cilium.io/v2alpha1
+kind: CiliumL2AnnouncementPolicy
+metadata:
+  name: ${LB_POOL_NAME}
+spec:
+  # Announce the LoadBalancer IPs Cilium allocates from the pool above.
+  loadBalancerIPs: true
+  # externalIPs stays off: nothing in this demo sets Service.spec.externalIPs.
+  externalIPs: false
+  # Regular expressions matched against the node's interfaces. Auto-detected
+  # from the default route by scripts/ensure-cilium.sh; override with
+  # LB_ANNOUNCE_INTERFACE (e.g. "enp.*" or ".*" for every interface).
+  interfaces:
+    - "${LB_ANNOUNCE_INTERFACE}"

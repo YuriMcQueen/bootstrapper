@@ -1,0 +1,55 @@
+# ExternalDNS values for the local zone. Rendered by bootstrap.sh phase 20 with
+# DNS_VARS: LOCAL_DOMAIN, DNS_NAMESPACE, EXTERNAL_DNS_OWNER_ID.
+#
+# Flow: ExternalDNS writes skydns-style records under /skydns in the etcd member
+# from dns/10-etcd.yaml; the etcd block in dns/20-coredns.yaml serves them.
+provider:
+  name: coredns
+
+env:
+  - name: ETCD_URLS
+    value: "http://etcd.${DNS_NAMESPACE}.svc.cluster.local:2379"
+
+extraArgs:
+  # Must match `path` in the etcd block of dns/20-coredns.yaml, WITH trailing
+  # slash: external-dns v0.20.0 concatenates the prefix and the reversed name
+  # without a separator, writing /skydnsabsolutlyproduction/... keys that the
+  # CoreDNS etcd plugin (which path-joins) never finds. Trailing slash =>
+  # keys land under /skydns/... as the plugin expects.
+  coredns-prefix: /skydns/
+
+# GitLab installs with global.ingress.enabled=false + gatewayApi.enabled=true,
+# so its hosts show up as HTTPRoutes. `ingress` covers charts that still ship
+# Ingress objects; `service` covers type LoadBalancer Services, whose record
+# target is the Gateway address (Cilium L2 pool IP, or the node IP in
+# ServiceLB mode).
+sources:
+  - gateway-httproute
+  - ingress
+  - service
+
+# ClusterIP Services are deliberately not published (no --publish-internal-services):
+# their record target would be a 10.43.x.x ClusterIP, resolvable but unreachable
+# from the workstation. Expose an app with an HTTPRoute/Ingress host instead.
+policy: sync
+txtOwnerId: ${EXTERNAL_DNS_OWNER_ID}
+
+domainFilters:
+  - ${LOCAL_DOMAIN}
+
+# No annotationFilter: the lab used one to share a single etcd between clusters.
+# Keep one etcd per cluster; if it is ever shared, bump EXTERNAL_DNS_CHART_VERSION
+# to >= 1.21.0 and set extraArgs coredns-strictly-owned: "true".
+interval: 30s
+logLevel: info
+
+rbac:
+  create: true
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 200m
+    memory: 128Mi

@@ -1,0 +1,1331 @@
+#!/usr/bin/env bash
+# Idempotent bootstrap for the local k3s GitLab + registry + Flux demo infrastructure.
+#
+# Requires a Linux host with systemd: it installs k3s and Cilium (eBPF) on the
+# host, restarts k3s via systemctl and configures systemd-resolved. On macOS or
+# Windows run it inside a Linux VM (see the Requirements section in README.md).
+#
+#   ./bootstrap.sh                 # run every phase
+#   ./bootstrap.sh --phase=20      # run one phase
+#   ./bootstrap.sh --from=40       # run phases 40..last
+#   ./bootstrap.sh --dry-run       # print actions, change nothing
+#   ./bootstrap.sh --no-sudo       # skip root host mutations
+#   ./bootstrap.sh --list          # list phases
+#   ./bootstrap.sh --uninstall     # remove everything the bootstrap installed
+#   ./bootstrap.sh --uninstall-k3s # also uninstall k3s itself (full nuke)
+#   ./bootstrap.sh --uninstall --yes --dry-run   # preview the teardown
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CONFIG_FILE="$REPO_DIR/config.env"
+
+DRY=0; NO_SUDO=0; ONLY=""; FROM=""; LIST=0; YES=0; UNINSTALL=0; UNINSTALL_K3S=0
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run) DRY=1 ;;
+    --no-sudo) NO_SUDO=1 ;;
+    --list) LIST=1 ;;
+    --yes|-y) YES=1 ;;
+    --uninstall) UNINSTALL=1 ;;
+    --uninstall-k3s) UNINSTALL=1; UNINSTALL_K3S=1 ;;
+    --phase=*) ONLY="${arg#*=}" ;;
+    --from=*)  FROM="${arg#*=}" ;;
+    -h|--help) grep -E '^#( |$)' "$0" | sed 's/^# \?//'; exit 0 ;;
+    *) echo "unknown arg: $arg" >&2; exit 2 ;;
+  esac
+done
+
+log()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m!!\033[0m %s\n'  "$*" >&2; }
+die()  { printf '\033[1;31mXX\033[0m %s\n'  "$*" >&2; exit 1; }
+
+run_cmd() {
+  if [ "$DRY" = 1 ]; then
+    printf '   [dry] %s\n' "$*"
+  else
+    eval "$*"
+  fi
+}
+
+need() { command -v "$1" >/dev/null 2>&1 || die "missing dependency: $1"; }
+
+write_if_not_dry() {
+  local file="$1"
+  if [ "$DRY" = 1 ]; then
+    printf '   [dry] write %s\n' "$file"
+    return 0
+  fi
+  mkdir -p "$(dirname "$file")"
+  cat > "$file"
+}
+
+PHASES=("10:k3s-prep" "15:cilium" "20:local-dns" "30:external-deps" "40:gitlab" "50:project" "60:secrets" "70:flux" "80:push-infra" "90:verify")
+if [ "$LIST" = 1 ]; then printf '%s\n' "${PHASES[@]}"; exit 0; fi
+
+[ -f "$CONFIG_FILE" ] || die "missing $CONFIG_FILE  (cp config.example.env config.env)"
+# shellcheck disable=SC1090
+set -a; . "$CONFIG_FILE"; set +a
+
+LOCAL_DOMAIN="${LOCAL_DOMAIN:-example.internal}"
+DNS_NAMESPACE="${DNS_NAMESPACE:-local-dns}"
+DNS_NODE_PORT="${DNS_NODE_PORT:-31053}"
+GITLAB_NAMESPACE="${GITLAB_NAMESPACE:-gitlab}"
+GITLAB_CHART="${GITLAB_CHART:-gitlab/gitlab}"
+GITLAB_CHART_VERSION="${GITLAB_CHART_VERSION:-10.6.4}"
+GITLAB_CHART_REF="${GITLAB_CHART_REF:-v${GITLAB_CHART_VERSION}}"
+GITLAB_CHART_REPO="${GITLAB_CHART_REPO:-https://gitlab.com/gitlab-org/charts/gitlab.git}"
+GITLAB_CHART_CACHE_DIR="${GITLAB_CHART_CACHE_DIR:-.bootstrap-cache/gitlab-charts}"
+GITLAB_SSH_PORT="${GITLAB_SSH_PORT:-2222}"
+GITLAB_RUNNER_INSTALL="${GITLAB_RUNNER_INSTALL:-true}"
+GITLAB_RUNNER_CONCURRENT="${GITLAB_RUNNER_CONCURRENT:-2}"
+EXTERNAL_DNS_CHART_VERSION="${EXTERNAL_DNS_CHART_VERSION:-1.20.0}"
+
+# k3s install / detection (phase 10). K3S_INSTALL=false only detects, never installs.
+K3S_INSTALL="${K3S_INSTALL:-true}"
+K3S_VERSION="${K3S_VERSION:-}"
+K3S_INSTALL_URL="${K3S_INSTALL_URL:-https://get.k3s.io}"
+K3S_SERVER_EXEC="${K3S_SERVER_EXEC:---disable traefik}"
+K3S_GATEWAY_API_VERSION="${K3S_GATEWAY_API_VERSION:-v1.2.1}"
+K3S_WAIT_TIMEOUT="${K3S_WAIT_TIMEOUT:-300}"
+
+NODE_IP="${NODE_IP:-}"
+[ -n "$NODE_IP" ] || NODE_IP="$("$REPO_DIR/scripts/get-host-ip.sh" 2>/dev/null || true)"
+[ -n "$NODE_IP" ] || NODE_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')"
+[ -n "$NODE_IP" ] || die "NODE_IP unset and auto-detect failed"
+
+LOCAL_DOMAIN="${LOCAL_DOMAIN#gitlab.}"
+GITLAB_HOST="${GITLAB_HOST:-gitlab.${LOCAL_DOMAIN}}"
+REGISTRY_HOST="${REGISTRY_HOST:-registry.${LOCAL_DOMAIN}}"
+GITLAB_URL="${GITLAB_URL:-http://${GITLAB_HOST}}"
+REGISTRY_URL="${REGISTRY_URL:-http://${REGISTRY_HOST}}"
+REGISTRY="${REGISTRY:-$REGISTRY_HOST}"
+GITLAB_ADMIN_USER="${GITLAB_ADMIN_USER:-root}"
+PROJECT_NAMESPACE="${PROJECT_NAMESPACE:-mycoolcompany}"
+PROJECT_NAME="${PROJECT_NAME:-int-example}"
+GIT_BRANCH="${GIT_BRANCH:-main}"
+CI_PUSH_TOKEN_NAME="${CI_PUSH_TOKEN_NAME:-example-ci}"
+DEPLOY_TOKEN_NAME="${DEPLOY_TOKEN_NAME:-flux-sync}"
+REGISTRY_DEPLOY_TOKEN_NAME="${REGISTRY_DEPLOY_TOKEN_NAME:-example-registry-read}"
+IMAGE_PULL_SECRET_NAME="${IMAGE_PULL_SECRET_NAME:-example-registry-pull}"
+FLUX_NAMESPACE="${FLUX_NAMESPACE:-flux-system}"
+APP_NAMESPACE="${APP_NAMESPACE:-default}"
+HOST_HELPER_IMAGE="${HOST_HELPER_IMAGE:-busybox:1.37}"
+EXTERNALDNS_ENABLED="${EXTERNALDNS_ENABLED:-true}"
+EXTERNAL_DNS_CHART="${EXTERNAL_DNS_CHART:-external-dns/external-dns}"
+EXTERNAL_DNS_REPO_URL="${EXTERNAL_DNS_REPO_URL:-https://kubernetes-sigs.github.io/external-dns/}"
+EXTERNAL_DNS_OWNER_ID="${EXTERNAL_DNS_OWNER_ID:-example}"
+ETCD_IMAGE="${ETCD_IMAGE:-quay.io/coreos/etcd:v3.5.15}"
+ETCD_STORAGE_SIZE="${ETCD_STORAGE_SIZE:-1Gi}"
+FLUX_INSTALL="${FLUX_INSTALL:-true}"
+PUSH_INFRA_REPO="${PUSH_INFRA_REPO:-false}"
+AGE_KEY_PATH="${AGE_KEY_PATH:-$HOME/.config/sops/age/keys.txt}"
+
+# Cluster access: the cluster/user/context names scripts/install-kubeconfig.sh
+# merges this k3s into under the operator's kubeconfig. Deliberately not k3s's own
+# `default`, so a merge cannot collide with an unrelated cluster of the same name.
+KUBE_CONTEXT="${KUBE_CONTEXT:-k3s-local}"
+# Admin kubeconfig to merge from: what `k3s server` writes.
+KUBECONFIG_SRC="${KUBECONFIG_SRC:-/etc/rancher/k3s/k3s.yaml}"
+
+# CNI + Gateway API provider (phases 15/40). cilium = Cilium replaces flannel
+# as CNI (k3s installed with --flannel-backend=none) and its embedded Envoy
+# serves Gateway API. envoy = k3s flannel + the GitLab chart's bundled Envoy
+# Gateway. GATEWAY_PROVIDER may only deviate from K3S_CNI towards envoy.
+K3S_CNI="${K3S_CNI:-cilium}"
+GATEWAY_PROVIDER="${GATEWAY_PROVIDER:-$([ "$K3S_CNI" = cilium ] && printf cilium || printf envoy)}"
+case "$GATEWAY_PROVIDER" in
+  cilium)
+    [ "$K3S_CNI" = cilium ] \
+      || die "GATEWAY_PROVIDER=cilium requires K3S_CNI=cilium; Cilium's Gateway API runs inside the Cilium agent"
+    GATEWAY_INSTALL_ENVOY=false
+    GATEWAY_CONFIGURE_ENVOY=false
+    GATEWAY_CLASS_NAME="${CILIUM_GATEWAY_CLASS:-cilium}"
+    GATEWAY_CLASS_ENABLED=false
+    ;;
+  envoy)
+    GATEWAY_INSTALL_ENVOY=true
+    GATEWAY_CONFIGURE_ENVOY=true
+    GATEWAY_CLASS_NAME=gitlab-gw
+    GATEWAY_CLASS_ENABLED=
+    ;;
+  *) die "GATEWAY_PROVIDER must be cilium or envoy (got $GATEWAY_PROVIDER)" ;;
+esac
+export GATEWAY_PROVIDER GATEWAY_INSTALL_ENVOY GATEWAY_CONFIGURE_ENVOY GATEWAY_CLASS_NAME GATEWAY_CLASS_ENABLED
+
+# Cilium L2 announcements + LoadBalancer IPAM (phase 15, cilium mode only).
+# k3s ServiceLB gives every LoadBalancer Service an svclb pod bound to the
+# node's hostPorts, so on a single node only the first Service can own port 80.
+# Cilium instead allocates an address from a pool per Gateway and answers ARP
+# for it (the built-in MetalLB equivalent): every Gateway gets its own IP, so
+# all of them own port 80 and the node's hostPorts stay free. GATEWAY_LB_IP is
+# the address the shared edge Gateway takes (GitLab, registry and everything
+# else routed through it) and the one the host pins gitlab/registry to.
+# LB_POOL_* default to a 10-wide range starting at GATEWAY_LB_IP
+# (scripts/ensure-cilium.sh), so one line is normally enough.
+CILIUM_L2_ENABLED="${CILIUM_L2_ENABLED:-true}"
+LB_POOL_NAME="${LB_POOL_NAME:-local-l2}"
+LB_POOL_START="${LB_POOL_START:-}"
+LB_POOL_STOP="${LB_POOL_STOP:-}"
+LB_ANNOUNCE_INTERFACE="${LB_ANNOUNCE_INTERFACE:-}"
+GATEWAY_LB_IP="${GATEWAY_LB_IP:-}"
+if [ "$CILIUM_L2_ENABLED" = "true" ] && [ "$K3S_CNI" = cilium ]; then
+  [ -n "$GATEWAY_LB_IP" ] \
+    || die "CILIUM_L2_ENABLED=true needs GATEWAY_LB_IP: a free LAN IPv4 for the edge Gateway (the pool is derived around it)"
+  [ "$GATEWAY_LB_IP" != "$NODE_IP" ] \
+    || die "GATEWAY_LB_IP must differ from NODE_IP ($NODE_IP): the node already owns that address, Cilium announces a separate one"
+  GITLAB_LB_IP="$GATEWAY_LB_IP"
+else
+  # ServiceLB mode: all LoadBalancer Services share the node IP and its single
+  # hostPort 80, which is why only one edge entrypoint is possible there.
+  GITLAB_LB_IP="$NODE_IP"
+fi
+export CILIUM_L2_ENABLED LB_POOL_NAME LB_POOL_START LB_POOL_STOP LB_ANNOUNCE_INTERFACE GATEWAY_LB_IP
+
+OUTPUT_DIR="$REPO_DIR/.bootstrap-output"
+VALUES_DIR="$REPO_DIR/.bootstrap-values"
+CHART_CACHE_DIR="$REPO_DIR/$GITLAB_CHART_CACHE_DIR"
+LOCAL_VALUES_FILE="$VALUES_DIR/gitlab-local-values.yaml"
+EXTERNALDNS_VALUES_FILE="$VALUES_DIR/externaldns-values.yaml"
+DEP_VALUES_FILE="${GITLAB_DEP_VALUES_FILE:-$GITLAB_CHART_CACHE_DIR/.values/dev-external.values.yaml}"
+case "$DEP_VALUES_FILE" in
+  /*) ;;
+  *) DEP_VALUES_FILE="$REPO_DIR/$DEP_VALUES_FILE" ;;
+esac
+ROOT_COMMANDS_FILE="$OUTPUT_DIR/root-commands.sh"
+
+SUDO=""
+if [ "$NO_SUDO" != 1 ] && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+  SUDO="sudo"
+fi
+
+# When run under sudo (e.g. `sudo ./bootstrap.sh --uninstall`), root has no
+# ~/.kube/config; k3s keeps its admin kubeconfig here.
+if [ "$(id -u)" = 0 ] && [ -z "${KUBECONFIG:-}" ] && [ ! -f "$HOME/.kube/config" ] \
+  && [ -f /etc/rancher/k3s/k3s.yaml ]; then
+  export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+fi
+
+# Context this run's clients should use, resolved by pin_kube_context(): the
+# merged name when the target file has it, otherwise that file's own context
+# (k3s.yaml calls it `default`). Empty until it is known.
+KUBE_RUN_CONTEXT=""
+
+# The kubeconfig this run reads and merges into: KUBECONFIG's first path, else
+# ~/.kube/config. Captured here, before any pinning, so a fallback below can never
+# hide the file that actually needs refreshing.
+KUBE_TARGET="${KUBECONFIG:-$HOME/.kube/config}"
+KUBE_TARGET="${KUBE_TARGET%%:*}"
+
+# Point kubectl and helm at one context for the whole run. A merged ~/.kube/config
+# keeps current-context on whatever cluster the operator last selected, and an
+# unpinned run would then install GitLab into that one. Also names the kubeconfig
+# file: while KUBECONFIG is unset the k3s kubectl wrapper ignores ~/.kube/config
+# and uses k3s.yaml, so `kubectl` and helm would otherwise use different files.
+# Silently does nothing while no file has a usable context (fresh machine).
+pin_kube_context() {
+  local dst="$KUBE_TARGET"
+  command -v kubectl >/dev/null 2>&1 || return 0
+  # A run that starts before the merge (bootstrap.sh --from 40) may have no file of
+  # its own yet: fall back to the admin file when it is readable.
+  if [ ! -f "$dst" ] && [ -r "$KUBECONFIG_SRC" ]; then
+    dst="$KUBECONFIG_SRC"
+  fi
+  export KUBECONFIG="$dst"
+  if kubectl --kubeconfig="$dst" config get-contexts -o name 2>/dev/null | grep -qxF "$KUBE_CONTEXT"; then
+    KUBE_RUN_CONTEXT="$KUBE_CONTEXT"
+  else
+    KUBE_RUN_CONTEXT="$(KUBECONFIG="$dst" kubectl config current-context 2>/dev/null || true)"
+    [ -n "$KUBE_RUN_CONTEXT" ] || return 0
+  fi
+  export KUBECTL_CONTEXT="$KUBE_RUN_CONTEXT" HELM_KUBECONTEXT="$KUBE_RUN_CONTEXT"
+}
+
+# Merge k3s's admin kubeconfig into the kubeconfigs this run owns. helm, flux and
+# the other clients read those files, never the k3s kubectl wrapper's k3s.yaml
+# fallback, so a missing or stale entry there is what surfaces as
+# `x509: certificate signed by unknown authority` in a later phase. Merging, rather
+# than copying k3s.yaml over them, keeps the operator's other clusters intact.
+merge_kubeconfig() {
+  local helper="$REPO_DIR/scripts/install-kubeconfig.sh"
+  local src="$KUBECONFIG_SRC"
+  local rc=0 home
+  [ -f "$src" ] || return 0
+  [ -x "$helper" ] || die "missing $helper"
+
+  # Bootstrap running as root reaches the API through k3s.yaml, but the invoking
+  # user's file still has to be refreshed: run it as them so the result keeps
+  # their ownership.
+  if [ "$(id -u)" = 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+    home="$(getent passwd "$SUDO_USER" | cut -d: -f6)"
+    if [ -n "$home" ] && [ -d "$home" ]; then
+      run_cmd "sudo -u '$SUDO_USER' env HOME='$home' DRY='$DRY' KUBE_CONTEXT='$KUBE_CONTEXT' KUBECONFIG_SRC='$src' KUBECONFIG='$home/.kube/config' bash '$helper' --quiet" \
+        || warn "could not merge $src into $home/.kube/config"
+    fi
+  fi
+
+  # Nothing to merge when this run reads the admin file itself.
+  [ "$KUBE_TARGET" = "$src" ] && return 0
+  DRY="$DRY" KUBE_CONTEXT="$KUBE_CONTEXT" KUBECONFIG_SRC="$src" KUBECONFIG="$KUBE_TARGET" \
+    "$helper" || rc=$?
+  [ "$rc" = 0 ] || die "could not merge $src into $KUBE_TARGET (exit $rc)"
+}
+
+DNS_VARS="DNS_NAMESPACE DNS_NODE_PORT NODE_IP GITLAB_LB_IP LOCAL_DOMAIN GITLAB_HOST REGISTRY_HOST ETCD_IMAGE ETCD_STORAGE_SIZE EXTERNAL_DNS_OWNER_ID"
+
+render_vars() {
+  local vars="$1"
+  envsubst "$(printf '$%s ' $vars)"
+}
+
+VALUES_VARS="LOCAL_DOMAIN GITLAB_HOST REGISTRY_HOST NODE_IP GITLAB_LB_IP GITLAB_URL GITLAB_SSH_PORT GITLAB_RUNNER_INSTALL GITLAB_RUNNER_CONCURRENT GATEWAY_INSTALL_ENVOY GATEWAY_CONFIGURE_ENVOY GATEWAY_CLASS_NAME GATEWAY_CLASS_ENABLED"
+
+# envsubst only reads the exported environment. The `${VAR:-default}` values set
+# above (ETCD_IMAGE, ETCD_STORAGE_SIZE, EXTERNAL_DNS_OWNER_ID, NODE_IP fallback…)
+# are plain shell vars when absent from config.env, so export every name
+# render_vars/render_template substitutes. Without this, e.g. the etcd image and
+# storage request render empty and the StatefulSet is rejected by the API.
+# shellcheck disable=SC2086
+export $DNS_VARS $VALUES_VARS
+
+render_template() {
+  local src="$1" dst="$2" vars="$3"
+  local tmp
+  tmp="$(mktemp)"
+  envsubst "$(printf '$%s ' $vars)" < "$src" > "$tmp"
+  if [ "$DRY" = 1 ]; then
+    rm -f "$tmp"
+    printf '   [dry] render %s -> %s\n' "$src" "$dst"
+    return 0
+  fi
+  mkdir -p "$(dirname "$dst")"
+  mv "$tmp" "$dst"
+}
+
+wait_deployment() {
+  local namespace="$1" name="$2" timeout="${3:-5m}"
+  if [ "$DRY" = 1 ]; then
+    printf '   [dry] wait for deployment %s/%s\n' "$namespace" "$name"
+    return 0
+  fi
+  local _
+  for _ in $(seq 1 60); do
+    if kubectl -n "$namespace" get deployment "$name" >/dev/null 2>&1 \
+      && kubectl -n "$namespace" wait --for=condition=Available "deployment/$name" --timeout=10s >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 5
+  done
+  die "timed out waiting for deployment $namespace/$name"
+}
+
+wait_statefulset() {
+  local namespace="$1" name="$2" timeout="${3:-5m}"
+  if [ "$DRY" = 1 ]; then
+    printf '   [dry] wait for statefulset %s/%s\n' "$namespace" "$name"
+    return 0
+  fi
+  local _
+  for _ in $(seq 1 60); do
+    if kubectl -n "$namespace" get statefulset "$name" >/dev/null 2>&1 \
+      && kubectl -n "$namespace" rollout status "statefulset/$name" --timeout=10s >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 5
+  done
+  die "timed out waiting for statefulset $namespace/$name"
+}
+
+wait_gitlab() {
+  if [ "$DRY" = 1 ]; then
+    printf '   [dry] wait for GitLab readiness\n'
+    return 0
+  fi
+  local _
+  for _ in $(seq 1 360); do
+    if curl --noproxy '*' --resolve "${GITLAB_HOST}:80:${GITLAB_LB_IP}" -fsS "${GITLAB_URL}/-/readiness" >/dev/null 2>&1; then
+      log "  GitLab ready"
+      return 0
+    fi
+    sleep 5
+  done
+  die "GitLab not ready in time: check kubectl -n ${GITLAB_NAMESPACE} pods"
+}
+
+toolbox_name() {
+  local name
+  name="$(kubectl -n "$GITLAB_NAMESPACE" get deployment -l app=gitlab,component=toolbox -o name 2>/dev/null | sed 's#deployment.apps/##' | head -n1)"
+  [ -n "$name" ] || name="$(kubectl -n "$GITLAB_NAMESPACE" get deployment -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null | grep toolbox | head -n1)"
+  [ -n "$name" ] || die "GitLab toolbox deployment not found in namespace $GITLAB_NAMESPACE"
+  printf '%s\n' "$name"
+}
+
+rails_runner() {
+  local toolbox
+  toolbox="$(toolbox_name)"
+  kubectl -n "$GITLAB_NAMESPACE" exec "deployment/$toolbox" -- env GU="$GITLAB_ADMIN_USER" gitlab-rails runner "$1"
+}
+
+ADMIN_PAT=""
+cleanup_pat() {
+  [ -n "$ADMIN_PAT" ] || return 0
+  rails_runner 'ActiveRecord::Base.connection.exec_update("UPDATE personal_access_tokens SET revoked = true WHERE name = '"'"'bootstrap'"'"'")' >/dev/null 2>&1 || true
+}
+
+mkpat() {
+  if [ "$DRY" = 1 ]; then
+    ADMIN_PAT="dry-run-token"
+    printf '   [dry] mint admin PAT\n'
+    return 0
+  fi
+  ADMIN_PAT="$(rails_runner 'u = User.find_by_username(ENV["GU"]); t = u.personal_access_tokens.new(name: "bootstrap", scopes: [:api], expires_at: 1.day.from_now); t.set_token(SecureRandom.hex(24)); t.save!; print t.token' | tail -n1 | tr -d '\r')"
+  [ -n "$ADMIN_PAT" ] || die "could not mint admin PAT"
+  trap cleanup_pat EXIT
+}
+
+api() {
+  local method="$1" path="$2"; shift 2
+  curl --noproxy '*' --resolve "${GITLAB_HOST}:80:${GITLAB_LB_IP}" -sSL -X "$method" \
+    -H "PRIVATE-TOKEN: $ADMIN_PAT" "${GITLAB_URL}/api/v4${path}" "$@"
+}
+
+root_required() {
+  local msg="$1"
+  if [ -n "$SUDO" ]; then
+    return 0
+  fi
+  warn "$msg requires root; commands written to $ROOT_COMMANDS_FILE"
+  return 1
+}
+
+ensure_k3s() {
+  local script="$REPO_DIR/scripts/ensure-k3s.sh"
+  [ -x "$script" ] || die "missing $script"
+  local rc=0
+  DRY="$DRY" K3S_NO_SUDO="$NO_SUDO" SUDO="$SUDO" SUDO_PRESET=1 \
+  K3S_INSTALL="$K3S_INSTALL" K3S_VERSION="$K3S_VERSION" K3S_INSTALL_URL="$K3S_INSTALL_URL" \
+  K3S_SERVER_EXEC="$K3S_SERVER_EXEC" K3S_GATEWAY_API_VERSION="$K3S_GATEWAY_API_VERSION" \
+  K3S_WAIT_TIMEOUT="$K3S_WAIT_TIMEOUT" \
+    "$script" || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    3) K3S_ROOT_REQUIRED=1; return 0 ;;
+    *) die "k3s detection/install failed (exit $rc)" ;;
+  esac
+}
+
+p10_k3s_prep() {
+  log "10 k3s-prep: k3s detect/install, cluster access, registry, Traefik conflict, root host config"
+  for c in git curl jq envsubst python3; do need "$c"; done
+
+  # Detect k3s and install it when missing. Needs root; if root is unavailable
+  # the install is deferred to the generated root script (K3S_ROOT_REQUIRED).
+  K3S_ROOT_REQUIRED=0
+  ensure_k3s
+
+  # Refresh and pin the run's cluster access now, not only in the root block below:
+  # that block is skipped once the host config is already applied, while helm, flux
+  # and the operator's own tools always read ~/.kube/config.
+  merge_kubeconfig
+  pin_kube_context
+
+  # In dry-run, or when k3s still needs root, we cannot reach the cluster yet.
+  # Emit the root script (it re-runs ensure-k3s.sh as root) and stop here.
+  if [ "$DRY" = 1 ]; then
+    mkdir -p "$OUTPUT_DIR" "$VALUES_DIR"
+    write_root_commands
+    printf '   [dry] detect/install k3s, verify cluster access, warn on Traefik, write root host commands\n'
+    return 0
+  fi
+  if [ "$K3S_ROOT_REQUIRED" = 1 ]; then
+    mkdir -p "$OUTPUT_DIR" "$VALUES_DIR"
+    write_root_commands
+    chmod 0755 "$ROOT_COMMANDS_FILE" || true
+    warn "k3s needs a root step (install/start or kubeconfig refresh); this run cannot elevate: sudo $ROOT_COMMANDS_FILE"
+    return 0
+  fi
+
+  for c in kubectl helm; do need "$c"; done
+  pin_kube_context
+  # Probe through the pinned context: a bare `kubectl` is the k3s wrapper, which
+  # falls back to k3s.yaml and would report success on a stale ~/.kube/config.
+  kubectl auth can-i get nodes >/dev/null 2>&1 \
+    || die "kubectl cannot reach k3s${KUBE_RUN_CONTEXT:+ as context $KUBE_RUN_CONTEXT}; run scripts/install-kubeconfig.sh or check /etc/rancher/k3s/k3s.yaml"
+  helm version >/dev/null || die "helm failed"
+
+  if ! kubectl get crd gateways.gateway.networking.k8s.io >/dev/null 2>&1; then
+    die "Gateway API CRD missing; set K3S_GATEWAY_API_VERSION (or apply the Gateway API CRDs) so k3s serves gateways.gateway.networking.k8s.io"
+  fi
+
+  if kubectl -n kube-system get svc traefik >/dev/null 2>&1 || helm -n kube-system status traefik >/dev/null 2>&1; then
+    warn "k3s Traefik is present and owns ingress ports; GitLab Envoy Gateway may conflict on 80/443"
+    root_required "permanently disable k3s Traefik" || true
+  fi
+
+  if kubectl -n kube-system get helmchart traefik >/dev/null 2>&1; then
+    warn "k3s HelmChart traefik exists; current HelmChart CRD may not support spec.disabled"
+  fi
+
+  if ! kubectl get crd helmcharts.helm.cattle.io >/dev/null 2>&1; then
+    warn "helmcharts.helm.cattle.io CRD not visible; continuing"
+  fi
+
+  mkdir -p "$OUTPUT_DIR" "$VALUES_DIR"
+  write_root_commands
+  chmod 0755 "$ROOT_COMMANDS_FILE" || true
+
+  if [ -n "$SUDO" ]; then
+    apply_host_config || root_required "apply host resolver and k3s registry config" || true
+  else
+    warn "root operations skipped or unavailable; review $ROOT_COMMANDS_FILE"
+  fi
+}
+
+write_root_commands() {
+  # A previous sudo run may have left these dirs root-owned; say so clearly
+  # instead of dying mid-heredoc with a bare "Permission denied".
+  mkdir -p "$OUTPUT_DIR" "$VALUES_DIR" 2>/dev/null || true
+  [ -w "$OUTPUT_DIR" ] && [ ! -e "$ROOT_COMMANDS_FILE" -o -w "$ROOT_COMMANDS_FILE" ] \
+    || die "cannot write $ROOT_COMMANDS_FILE (root-owned leftovers?); fix with: sudo chown -R '$(id -un)' '$OUTPUT_DIR' '$VALUES_DIR'"
+  # A line continuation inside this heredoc has to be written as \\: an unquoted
+  # heredoc consumes a single backslash before a newline, which would otherwise
+  # collapse the command onto one line in the generated script.
+  write_if_not_dry "$ROOT_COMMANDS_FILE" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+
+ZONE="${LOCAL_DOMAIN}"
+DNS_IP="${NODE_IP}"
+DNS_PORT="${DNS_NODE_PORT}"
+REGISTRY_HOST="${REGISTRY_HOST}"
+# Address the zone's edge entrypoint answers on: the Cilium L2 pool IP in
+# cilium mode, the node IP when k3s ServiceLB still owns LoadBalancer Services.
+GITLAB_IP="${GITLAB_LB_IP}"
+
+# Detect k3s and install it when missing (idempotent). This must run first: the
+# host config below restarts the k3s service, so k3s has to exist already.
+if [ ! -x "${REPO_DIR}/scripts/ensure-k3s.sh" ]; then
+  echo "missing ${REPO_DIR}/scripts/ensure-k3s.sh" >&2
+  exit 1
+fi
+K3S_NO_SUDO=1 DRY=0 \\
+  K3S_INSTALL='${K3S_INSTALL}' K3S_VERSION='${K3S_VERSION}' K3S_INSTALL_URL='${K3S_INSTALL_URL}' \\
+  K3S_SERVER_EXEC='${K3S_SERVER_EXEC}' K3S_GATEWAY_API_VERSION='${K3S_GATEWAY_API_VERSION}' \\
+  K3S_WAIT_TIMEOUT='${K3S_WAIT_TIMEOUT}' \\
+  "${REPO_DIR}/scripts/ensure-k3s.sh"
+
+# The node routes the zone through its own NodePort, exactly like a workstation
+# does. The two infrastructure hosts stay in /etc/hosts as well: containerd must
+# resolve the registry host to pull images, before the in-cluster DNS exists.
+# They are pinned to the edge address (Cilium L2 pool IP or node IP), never to
+# a resolver address.
+ZONE="\$ZONE" DNS_IP="\${DNS_IP}" DNS_PORT="\${DNS_PORT}" NODE_IP="\${GITLAB_IP}" \\
+  HOSTS="${GITLAB_HOST} ${REGISTRY_HOST}" \\
+  bash "${REPO_DIR}/scripts/update-root-dns-resolver.sh"
+
+install -d -m 0755 /etc/rancher/k3s
+if [ -f /etc/rancher/k3s/registries.yaml ]; then
+  cp -a /etc/rancher/k3s/registries.yaml /etc/rancher/k3s/registries.yaml.bak
+fi
+python3 - "\${REGISTRY_HOST}" <<'PY'
+import pathlib
+import sys
+
+host = sys.argv[1]
+path = pathlib.Path("/etc/rancher/k3s/registries.yaml")
+endpoint = f"http://{host}"
+
+try:
+    import yaml
+except ModuleNotFoundError:
+    raise SystemExit("python3-yaml is required to merge /etc/rancher/k3s/registries.yaml")
+
+data = {"mirrors": {}}
+if path.exists():
+    loaded = yaml.safe_load(path.read_text() or "{}") or {}
+    if isinstance(loaded, dict):
+        data = loaded
+
+mirrors = data.setdefault("mirrors", {})
+mirror = mirrors.setdefault(host, {})
+endpoints = mirror.setdefault("endpoint", [])
+if endpoint not in endpoints:
+    endpoints.append(endpoint)
+
+path.write_text(yaml.safe_dump(data, sort_keys=False))
+PY
+
+# disable: kube-proxy in cilium mode (Cilium's kubeProxyReplacement owns the
+# Service data path) plus servicelb when Cilium announces the LoadBalancer IPs
+# from its L2 pool. An envoy/ServiceLB run removes those entries again.
+K3S_CNI='${K3S_CNI}' CILIUM_L2_ENABLED='${CILIUM_L2_ENABLED}' python3 <<'PY'
+import os
+import pathlib
+
+try:
+    import yaml
+except ModuleNotFoundError:
+    raise SystemExit("python3-yaml is required to merge /etc/rancher/k3s/config.yaml")
+
+path = pathlib.Path("/etc/rancher/k3s/config.yaml")
+data = {}
+if path.exists():
+    loaded = yaml.safe_load(path.read_text() or "{}") or {}
+    if isinstance(loaded, dict):
+        data = loaded
+
+disable = data.get("disable", [])
+if disable is None:
+    disable = []
+elif isinstance(disable, str):
+    disable = [disable]
+elif not isinstance(disable, list):
+    raise SystemExit("/etc/rancher/k3s/config.yaml disable must be a string or list")
+
+cilium = os.environ.get("K3S_CNI") == "cilium"
+if "traefik" not in disable:
+    disable.append("traefik")
+# kube-proxy: Cilium's kubeProxyReplacement owns the Service data path.
+# servicelb: k3s's klipper-lb writes status.loadBalancer itself and binds the
+# node's hostPorts, so it races Cilium's LB IPAM (and holds hostPort 80 for the
+# first Service only). Off whenever Cilium announces pool addresses.
+wanted = {"kube-proxy": cilium, "servicelb": cilium and os.environ.get("CILIUM_L2_ENABLED") == "true"}
+for component, want in wanted.items():
+    if want and component not in disable:
+        disable.append(component)
+    if not want:
+        disable = [c for c in disable if c != component]
+data["disable"] = disable
+
+# /etc/rancher/k3s/k3s.yaml defaults to 0600 root; 0644 lets the unprivileged
+# bootstrap user (and the k3s kubectl wrapper) talk to the API directly.
+data["write-kubeconfig-mode"] = "0644"
+
+path.parent.mkdir(parents=True, exist_ok=True)
+path.write_text(yaml.safe_dump(data, sort_keys=False))
+PY
+
+# Root talks to the local API through k3s's own admin kubeconfig: it is always
+# this cluster and always current, while the operator's ~/.kube/config may select
+# an unrelated cluster (and helm does not use the kubectl wrapper's fallback).
+if [ -r /etc/rancher/k3s/k3s.yaml ]; then
+  export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+else
+  export KUBECONFIG="\${KUBECONFIG:-\${HOME}/.kube/config}"
+fi
+helm -n kube-system uninstall traefik traefik-crd >/dev/null 2>&1 || true
+kubectl -n kube-system delete helmchart traefik traefik-crd --ignore-not-found >/dev/null 2>&1 || true
+systemctl restart k3s
+
+# Cilium (cilium mode): the kube-proxy deployment is not garbage-collected by
+# the disable flag; k3s just restarted with kube-proxy off, so this sticks.
+if [ '${K3S_CNI}' = cilium ]; then
+  kubectl -n kube-system delete ds kube-proxy --ignore-not-found >/dev/null 2>&1 || true
+fi
+
+# servicelb is off in Cilium L2 mode: drop its hostPort-holding svclb pods and
+# the k3s finalizer they leave on LoadBalancer Services.
+if [ '${CILIUM_L2_ENABLED}' = true ] && [ -f "${REPO_DIR}/scripts/cleanup-k3s-servicelb.sh" ]; then
+  bash "${REPO_DIR}/scripts/cleanup-k3s-servicelb.sh" || true
+fi
+
+# Merge the refreshed admin kubeconfig into the invoking user's own file: helm,
+# flux and the other clients read that file, and a copy of k3s.yaml over it would
+# drop their other clusters. Run as them, so the result keeps their ownership.
+if [ -n "\${SUDO_USER:-}" ] && [ "\${SUDO_USER}" != root ]; then
+  UHOME="\$(getent passwd "\${SUDO_USER}" | cut -d: -f6)"
+  if [ -n "\$UHOME" ] && [ -x "${REPO_DIR}/scripts/install-kubeconfig.sh" ]; then
+    # k3s.yaml is 0644 after the restart above, so the operator can read it;
+    # running as them keeps the merged file owned by them.
+    HELPER="${REPO_DIR}/scripts/install-kubeconfig.sh"
+    sudo -u "\${SUDO_USER}" env HOME="\$UHOME" KUBE_CONTEXT='${KUBE_CONTEXT}' \\
+      KUBECONFIG="\$UHOME/.kube/config" bash "\$HELPER" --quiet \\
+      || echo "!! could not merge /etc/rancher/k3s/k3s.yaml into \$UHOME/.kube/config"
+  fi
+fi
+
+kubectl -n kube-system rollout status deployment/coredns --timeout=10m || true
+TARGET_IP="\$(kubectl -n ${DNS_NAMESPACE} get svc coredns -o jsonpath='{.spec.clusterIP}' 2>/dev/null || true)"
+if [ -n "\$TARGET_IP" ] && [ -x "${REPO_DIR}/scripts/update-k3s-coredns-zone.sh" ]; then
+  ZONE="\$ZONE" TARGET_IP="\$TARGET_IP" "${REPO_DIR}/scripts/update-k3s-coredns-zone.sh"
+fi
+
+cat > "/etc/${LOCAL_DOMAIN}-bootstrap-root" <<MARKER
+ZONE=${LOCAL_DOMAIN}
+DNS=${NODE_IP}:${DNS_NODE_PORT}
+REGISTRY=${REGISTRY_HOST}
+MARKER
+chmod 0644 "/etc/${LOCAL_DOMAIN}-bootstrap-root"
+EOF
+}
+
+run_host_privileged() {
+  local helper="$1"
+  shift
+  if [ "$DRY" = 1 ]; then
+    printf '   [dry] privileged host exec: %s\n' "$*"
+    return 0
+  fi
+  kubectl -n "$APP_NAMESPACE" delete pod "$helper" --ignore-not-found >/dev/null 2>&1
+  kubectl apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ${helper}
+  namespace: ${APP_NAMESPACE}
+  labels:
+    example.io/host-helper: "true"
+spec:
+  hostNetwork: true
+  hostPID: true
+  restartPolicy: Never
+  containers:
+    - name: host-helper
+      image: ${HOST_HELPER_IMAGE}
+      command: ["sleep", "infinity"]
+      securityContext:
+        privileged: true
+      volumeMounts:
+        - name: host-root
+          mountPath: /host
+  volumes:
+    - name: host-root
+      hostPath:
+        path: /
+EOF
+  kubectl -n "$APP_NAMESPACE" wait --for=condition=Ready "pod/${helper}" --timeout=120s >/dev/null
+  kubectl -n "$APP_NAMESPACE" exec "$helper" -- "$@"
+}
+
+apply_root_dns() {
+  local helper="example-bootstrap-host-helper"
+  local script="$REPO_DIR/scripts/update-root-dns-resolver.sh"
+  # gitlab/registry stay static in /etc/hosts: they are the two names the node
+  # itself must resolve before (or without) the in-cluster DNS. Everything else
+  # in the zone is answered by ExternalDNS over the NodePort. They point at the
+  # edge address (GITLAB_LB_IP), which is the Cilium L2 pool IP in cilium mode;
+  # the resolver itself always goes to the CoreDNS NodePort on NODE_IP.
+  local -a resolver_env=(
+    "ZONE=$LOCAL_DOMAIN"
+    "DNS_IP=$NODE_IP"
+    "DNS_PORT=$DNS_NODE_PORT"
+    "NODE_IP=$GITLAB_LB_IP"
+    "HOSTS=$GITLAB_HOST $REGISTRY_HOST"
+  )
+
+  if [ "$DRY" = 1 ]; then
+    printf '   [dry] route %s to %s:%s and pin %s %s to %s in the host\n' \
+      "$LOCAL_DOMAIN" "$NODE_IP" "$DNS_NODE_PORT" "$GITLAB_HOST" "$REGISTRY_HOST" "$GITLAB_LB_IP"
+    return 0
+  fi
+  if [ -n "$SUDO" ]; then
+    env "${resolver_env[@]}" "$SUDO" bash "$script"
+  elif run_host_privileged "$helper" env "${resolver_env[@]}" chroot /host bash "$script"; then
+    kubectl -n "$APP_NAMESPACE" delete pod "$helper" --ignore-not-found >/dev/null 2>&1 || true
+    return 0
+  else
+    kubectl -n "$APP_NAMESPACE" delete pod "$helper" --ignore-not-found >/dev/null 2>&1 || true
+    warn "could not configure host DNS automatically; review $ROOT_COMMANDS_FILE"
+    return 1
+  fi
+}
+
+apply_host_config() {
+  [ -n "$SUDO" ] || return 1
+  local reg="$REGISTRY_HOST"
+
+  if ! $SUDO test -f /etc/rancher/k3s/registries.yaml || ! $SUDO grep -q "$reg" /etc/rancher/k3s/registries.yaml; then
+    $SUDO mkdir -p /etc/rancher/k3s
+    $SUDO python3 - "$reg" <<'PY'
+import pathlib
+import sys
+
+host = sys.argv[1]
+path = pathlib.Path("/etc/rancher/k3s/registries.yaml")
+endpoint = f"http://{host}"
+
+try:
+    import yaml
+except ModuleNotFoundError:
+    raise SystemExit("python3-yaml is required to merge /etc/rancher/k3s/registries.yaml")
+data = {"mirrors": {}}
+if path.exists():
+    loaded = yaml.safe_load(path.read_text() or "{}") or {}
+    if isinstance(loaded, dict):
+        data = loaded
+
+mirrors = data.setdefault("mirrors", {})
+mirror = mirrors.setdefault(host, {})
+endpoints = mirror.setdefault("endpoint", [])
+if endpoint not in endpoints:
+    endpoints.append(endpoint)
+
+path.write_text(yaml.safe_dump(data, sort_keys=False))
+PY
+    $SUDO systemctl restart k3s
+  fi
+
+  # disable: kube-proxy in cilium mode (Cilium's kubeProxyReplacement owns the
+  # Service data path) plus servicelb when Cilium announces the LoadBalancer
+  # IPs from its L2 pool. An envoy/ServiceLB run removes those again.
+  $SUDO env "K3S_CNI=$K3S_CNI" "CILIUM_L2_ENABLED=$CILIUM_L2_ENABLED" python3 - <<'PY'
+import os
+import pathlib
+
+try:
+    import yaml
+except ModuleNotFoundError:
+    raise SystemExit("python3-yaml is required to merge /etc/rancher/k3s/config.yaml")
+
+path = pathlib.Path("/etc/rancher/k3s/config.yaml")
+data = {}
+if path.exists():
+    loaded = yaml.safe_load(path.read_text() or "{}") or {}
+    if isinstance(loaded, dict):
+        data = loaded
+
+disable = data.get("disable", [])
+if disable is None:
+    disable = []
+elif isinstance(disable, str):
+    disable = [disable]
+elif not isinstance(disable, list):
+    raise SystemExit("/etc/rancher/k3s/config.yaml disable must be a string or list")
+
+cilium = os.environ.get("K3S_CNI") == "cilium"
+if "traefik" not in disable:
+    disable.append("traefik")
+# kube-proxy: Cilium's kubeProxyReplacement owns the Service data path.
+# servicelb: k3s's klipper-lb writes status.loadBalancer itself and binds the
+# node's hostPorts, so it races Cilium's LB IPAM (and holds hostPort 80 for the
+# first Service only). Off whenever Cilium announces pool addresses.
+wanted = {"kube-proxy": cilium, "servicelb": cilium and os.environ.get("CILIUM_L2_ENABLED") == "true"}
+for component, want in wanted.items():
+    if want and component not in disable:
+        disable.append(component)
+    if not want:
+        disable = [c for c in disable if c != component]
+data["disable"] = disable
+
+# /etc/rancher/k3s/k3s.yaml defaults to 0600 root; 0644 lets the unprivileged
+# bootstrap user (and the k3s kubectl wrapper) talk to the API directly.
+data["write-kubeconfig-mode"] = "0644"
+
+path.parent.mkdir(parents=True, exist_ok=True)
+path.write_text(yaml.safe_dump(data, sort_keys=False))
+PY
+
+  $SUDO helm -n kube-system uninstall traefik traefik-crd >/dev/null 2>&1 || true
+  $SUDO kubectl -n kube-system delete helmchart traefik traefik-crd --ignore-not-found >/dev/null 2>&1 || true
+  $SUDO systemctl restart k3s
+
+  # Cilium (cilium mode): drop the stale kube-proxy deployment; k3s restarted
+  # with kube-proxy disabled, so it is not recreated.
+  if [ "$K3S_CNI" = cilium ]; then
+    $SUDO kubectl -n kube-system delete ds kube-proxy --ignore-not-found >/dev/null 2>&1 || true
+  fi
+
+  # k3s restarted with a rewritten config: merge the admin kubeconfig into the
+  # operator's file and pin this run's clients to the local context, so the calls
+  # below and every later phase reach this cluster instead of whatever
+  # ~/.kube/config happens to have selected. These are plain API calls, so they
+  # run unprivileged through that pinned access rather than through sudo.
+  export KUBECONFIG="$KUBE_TARGET"
+  merge_kubeconfig
+  pin_kube_context
+
+  # servicelb is off in Cilium L2 mode: drop its hostPort-holding svclb pods
+  # and the k3s finalizer they leave on LoadBalancer Services.
+  if [ "$K3S_CNI" = cilium ] && [ "$CILIUM_L2_ENABLED" = true ]; then
+    bash "$REPO_DIR/scripts/cleanup-k3s-servicelb.sh" >/dev/null 2>&1 || true
+  fi
+
+  kubectl -n kube-system rollout status deployment/coredns --timeout=10m || true
+  local target_ip
+  target_ip="$(kubectl -n "$DNS_NAMESPACE" get svc coredns -o jsonpath='{.spec.clusterIP}' 2>/dev/null || true)"
+  if [ -n "$target_ip" ] && [ -x "$REPO_DIR/scripts/update-k3s-coredns-zone.sh" ]; then
+    ZONE="$LOCAL_DOMAIN" TARGET_IP="$target_ip" "$REPO_DIR/scripts/update-k3s-coredns-zone.sh"
+  fi
+  apply_root_dns || true
+
+  printf 'ZONE=%s\nDNS=%s:%s\nREGISTRY=%s\n' \
+    "$LOCAL_DOMAIN" "$NODE_IP" "$DNS_NODE_PORT" "$REGISTRY_HOST" \
+    | $SUDO tee "/etc/${LOCAL_DOMAIN}-bootstrap-root" >/dev/null
+  $SUDO chmod 0644 "/etc/${LOCAL_DOMAIN}-bootstrap-root"
+}
+
+install_external_dns() {
+  if [ "$EXTERNALDNS_ENABLED" != "true" ]; then
+    printf '   [skip] EXTERNALDNS_ENABLED=false\n'
+    return 0
+  fi
+  run_cmd "helm repo add external-dns '$EXTERNAL_DNS_REPO_URL'"
+  run_cmd "helm repo update"
+  render_template "$REPO_DIR/dns/externaldns-values.yaml" "$EXTERNALDNS_VALUES_FILE" "$DNS_VARS"
+  if [ "$DRY" = 1 ]; then
+    printf '   [dry] helm upgrade --install external-dns %s --namespace %s\n' "$EXTERNAL_DNS_CHART" "$DNS_NAMESPACE"
+    return 0
+  fi
+
+  local version_flag=""
+  [ -n "$EXTERNAL_DNS_CHART_VERSION" ] && version_flag="--version '$EXTERNAL_DNS_CHART_VERSION'"
+  run_cmd "helm upgrade --install external-dns '$EXTERNAL_DNS_CHART' --namespace '$DNS_NAMESPACE' --values '$EXTERNALDNS_VALUES_FILE' $version_flag --wait --timeout 5m"
+  kubectl -n "$DNS_NAMESPACE" rollout status deployment/external-dns --timeout=5m >/dev/null \
+    || warn "external-dns is not ready: kubectl -n $DNS_NAMESPACE logs deployment/external-dns"
+}
+
+p15_cilium() {
+  log "15 cilium: CNI + Gateway API + L2 pool (no-op when K3S_CNI!=cilium)"
+  if [ "$K3S_CNI" != cilium ]; then
+    [ "$DRY" = 1 ] && printf '   [dry] K3S_CNI=%s -> skip Cilium\n' "$K3S_CNI"
+    return 0
+  fi
+  [ "$DRY" != 1 ] && need helm
+  # CILIUM_L2_ENABLED / LB_* / GATEWAY_LB_IP are exported above; NODE_IP has to
+  # be passed explicitly (it may be auto-detected, so config.env can be empty).
+  run_cmd "NODE_IP='$NODE_IP' bash '$REPO_DIR/scripts/ensure-cilium.sh'"
+}
+
+p20_local_dns() {
+  log "20 local-dns: etcd, CoreDNS zone, ExternalDNS, k3s forward"
+  local dns_dir="$REPO_DIR/dns"
+  if [ "$DRY" = 1 ]; then
+    printf '   [dry] apply etcd + local DNS manifests, install ExternalDNS, patch k3s CoreDNS\n'
+    install_external_dns
+    return 0
+  fi
+
+  kubectl create namespace "$DNS_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  for f in 00-namespace.yaml 10-etcd.yaml 20-coredns.yaml; do
+    render_vars "$DNS_VARS" < "$dns_dir/$f" | kubectl apply -f -
+  done
+
+  wait_statefulset "$DNS_NAMESPACE" etcd 10m
+  wait_deployment "$DNS_NAMESPACE" coredns 10m
+  # the Corefile gained the etcd block: restart instead of waiting for the
+  # configmap sync plus the reload plugin
+  kubectl -n "$DNS_NAMESPACE" rollout restart deployment/coredns >/dev/null
+  kubectl -n "$DNS_NAMESPACE" rollout status deployment/coredns --timeout=5m
+
+  install_external_dns
+
+  local target_ip
+  target_ip="$(kubectl -n "$DNS_NAMESPACE" get svc coredns -o jsonpath='{.spec.clusterIP}')"
+  [ -n "$target_ip" ] || die "local CoreDNS ClusterIP is empty"
+  run_cmd "ZONE='$LOCAL_DOMAIN' TARGET_IP='$target_ip' '$REPO_DIR/scripts/update-k3s-coredns-zone.sh'"
+  apply_root_dns || true
+}
+
+p30_external_deps() {
+  log "30 external-deps: GitLab chart cache + CloudNativePG + Valkey + Garage"
+  run_cmd "helm repo add gitlab https://charts.gitlab.io"
+  run_cmd "helm repo update"
+  if [ -d "$CHART_CACHE_DIR" ]; then
+    log "  chart cache exists: $CHART_CACHE_DIR"
+  else
+    run_cmd "git clone --depth 1 --branch '$GITLAB_CHART_REF' --filter=blob:none '$GITLAB_CHART_REPO' '$CHART_CACHE_DIR'"
+  fi
+
+  if [ -f "$DEP_VALUES_FILE" ]; then
+    log "  external dependency values already present: $DEP_VALUES_FILE"
+  else
+    run_cmd "NAMESPACE='$GITLAB_NAMESPACE' bash '$CHART_CACHE_DIR/scripts/dev_dependencies.sh' setup"
+  fi
+}
+
+p40_gitlab() {
+  log "40 gitlab: install GitLab chart with local HTTP + Gateway API values"
+  run_cmd "helm repo add gitlab https://charts.gitlab.io"
+  run_cmd "helm repo update"
+  if [ ! -f "$DEP_VALUES_FILE" ]; then
+    [ "$DRY" = 1 ] || die "missing external dependency values: $DEP_VALUES_FILE; run phase 30"
+    printf '   [dry] would require external dependency values from phase 30: %s\n' "$DEP_VALUES_FILE"
+  fi
+
+  render_template "$REPO_DIR/gitlab/local-values.yaml" "$LOCAL_VALUES_FILE" "$VALUES_VARS"
+  if [ "$DRY" = 1 ]; then
+    printf '   [dry] helm upgrade --install gitlab %s --namespace %s\n' "$GITLAB_CHART" "$GITLAB_NAMESPACE"
+    return 0
+  fi
+
+  kubectl create namespace "$GITLAB_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  run_cmd "'$REPO_DIR/scripts/install-gitlab-gateway-crds.sh'"
+  helm upgrade --install gitlab "$GITLAB_CHART" \
+    --namespace "$GITLAB_NAMESPACE" \
+    --version "$GITLAB_CHART_VERSION" \
+    --values "$DEP_VALUES_FILE" \
+    --values "$LOCAL_VALUES_FILE" \
+    --skip-crds \
+    --timeout 60m \
+    --wait
+
+  kubectl -n "$GITLAB_NAMESPACE" get deploy,svc,pods || true
+  wait_gitlab
+}
+
+p50_project() {
+  log "50 project: ensure $PROJECT_NAMESPACE/$PROJECT_NAME, Auto DevOps off, GIT_PUSH_TOKEN variable"
+  if [ "$DRY" = 1 ]; then
+    printf '   [dry] wait for GitLab, create project/group if needed, create GIT_PUSH_TOKEN variable\n'
+    return 0
+  fi
+  wait_gitlab
+  [ -n "$ADMIN_PAT" ] || mkpat
+
+  local encoded nid nkind ns_json pid resp expires token_args token tmp
+  encoded="${PROJECT_NAMESPACE//\//%2F}"
+
+  # Lookup by encoded path (/projects/ns%2Fname) is unreliable: the proxy chain
+  # normalizes %2F back to / before GitLab matches, so an existing project
+  # comes back not-found. Resolve the namespace instead and match the project
+  # inside its project list (the namespace path for a flat namespace carries
+  # no slash, so it is not affected).
+  namespace_lookup() {
+    ns_json="$(api GET "/namespaces/$encoded")"
+    nid="$(jq -r '.id // empty' <<<"$ns_json")"
+    nkind="$(jq -r '.kind // empty' <<<"$ns_json")"
+    if [ -z "$nid" ]; then
+      api POST /groups -d "name=${PROJECT_NAMESPACE##*/}&path=${PROJECT_NAMESPACE##*/}&visibility=private" >/dev/null
+      ns_json="$(api GET "/namespaces/$encoded")"
+      nid="$(jq -r '.id // empty' <<<"$ns_json")"
+      nkind="$(jq -r '.kind // empty' <<<"$ns_json")"
+    fi
+    # Last resort: the admin's user namespace.
+    [ -n "$nid" ] || { nid="$(api GET "/users?username=$GITLAB_ADMIN_USER" | jq -r '.[0].id')"; nkind="user"; }
+  }
+  namespace_project_id() {
+    api GET "/${nkind:-group}s/$nid/projects?search=$PROJECT_NAME&per_page=100" 2>/dev/null |
+      jq -r --arg p "$PROJECT_NAMESPACE/$PROJECT_NAME" '.[] | select(.path_with_namespace == $p) | .id' 2>/dev/null |
+      head -1
+  }
+
+  namespace_lookup
+  pid="$(namespace_project_id || true)"
+  if [ -n "$pid" ]; then
+    log "  project exists id=$pid - skip create"
+  else
+    resp="$(api POST /projects -d "name=$PROJECT_NAME&path=$PROJECT_NAME&namespace_id=$nid&visibility=private&default_branch=$GIT_BRANCH")"
+    pid="$(jq -r '.id // empty' <<<"$resp" 2>/dev/null)"
+    if [ -z "$pid" ]; then
+      # 400 "has already been taken": it exists but the listing missed it; re-check.
+      pid="$(namespace_project_id || true)"
+      [ -n "$pid" ] || die "project create failed: $(jq -c '.message // .' <<<"$resp" 2>/dev/null || printf '%s' "$resp")"
+      log "  project already existed id=$pid - skip create"
+    else
+      log "  created project id=$pid"
+    fi
+  fi
+
+  api PUT "/projects/$pid" -d "auto_devops_enabled=false" >/dev/null || true
+  printf '%s\n' "$pid" > "$REPO_DIR/.bootstrap-pid"
+
+  if [ -n "$(api GET "/projects/$pid/variables/GIT_PUSH_TOKEN" | jq -r '.key // empty')" ]; then
+    log "  GIT_PUSH_TOKEN var already set - skip"
+  elif [ "$DRY" = 1 ]; then
+    printf '   [dry] create project access token + GIT_PUSH_TOKEN var\n'
+  else
+    expires="$(date -d '+1 year' +%F 2>/dev/null || true)"
+    token_args="name=$CI_PUSH_TOKEN_NAME&scopes[]=write_repository&access_level=40"
+    [ -n "$expires" ] && token_args+="&expires_at=$expires"
+    token="$(api POST "/projects/$pid/access_tokens" -d "$token_args" | jq -r '.token // empty')"
+    [ -n "$token" ] || die "project token create failed"
+    tmp="$(mktemp)"
+    printf 'key=GIT_PUSH_TOKEN\nvalue=%s\nmasked=true\nprotected=false\nvariable_type=env_var\n' "$token" > "$tmp"
+    curl --noproxy '*' --resolve "${GITLAB_HOST}:80:${GITLAB_LB_IP}" -sS -X POST \
+      -H "PRIVATE-TOKEN: $ADMIN_PAT" \
+      --data-urlencode "key=GIT_PUSH_TOKEN" \
+      --data-urlencode "value=$token" \
+      --data-urlencode "masked=true" \
+      --data-urlencode "protected=false" \
+      --data-urlencode "variable_type=env_var" \
+      "${GITLAB_URL}/api/v4/projects/${pid}/variables" >/dev/null
+    rm -f "$tmp"
+    log "  GIT_PUSH_TOKEN var created"
+  fi
+}
+
+p60_secrets() {
+  log "60 secrets: age key, Flux git auth, registry pull secret"
+  need age
+  if [ ! -s "$AGE_KEY_PATH" ]; then
+    run_cmd "mkdir -p \"$(dirname '$AGE_KEY_PATH')\" && age-keygen -o '$AGE_KEY_PATH' 2>/dev/null && chmod 600 '$AGE_KEY_PATH'"
+    warn "generated or would generate NEW age key at $AGE_KEY_PATH - back it up"
+  fi
+  [ "$DRY" = 1 ] && return 0
+
+  local pid dt username token
+  kubectl create namespace "$FLUX_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  kubectl create namespace "$APP_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  kubectl -n "$FLUX_NAMESPACE" get secret sops-age >/dev/null 2>&1 \
+    || kubectl -n "$FLUX_NAMESPACE" create secret generic sops-age --from-file=age.agekey="$AGE_KEY_PATH"
+
+  pid="$(cat "$REPO_DIR/.bootstrap-pid" 2>/dev/null || echo)"
+  [ -n "$pid" ] || die "no project id (.bootstrap-pid); run phase 50 first"
+
+  if ! kubectl -n "$FLUX_NAMESPACE" get secret flux-git-auth >/dev/null 2>&1; then
+    [ -n "$ADMIN_PAT" ] || mkpat
+    dt="$(api POST "/projects/$pid/deploy_tokens" -d "name=$DEPLOY_TOKEN_NAME&scopes[]=read_repository")"
+    username="$(jq -r '.username // empty' <<<"$dt")"
+    token="$(jq -r '.token // empty' <<<"$dt")"
+    [ -n "$username" ] && [ -n "$token" ] || die "deploy token create failed"
+    kubectl -n "$FLUX_NAMESPACE" create secret generic flux-git-auth \
+      --from-literal=username="$username" \
+      --from-literal=password="$token"
+    log "  created flux-git-auth secret"
+  fi
+
+  if ! kubectl -n "$APP_NAMESPACE" get secret "$IMAGE_PULL_SECRET_NAME" >/dev/null 2>&1; then
+    [ -n "$ADMIN_PAT" ] || mkpat
+    dt="$(api POST "/projects/$pid/deploy_tokens" -d "name=$REGISTRY_DEPLOY_TOKEN_NAME&scopes[]=read_registry")"
+    username="$(jq -r '.username // empty' <<<"$dt")"
+    token="$(jq -r '.token // empty' <<<"$dt")"
+    [ -n "$username" ] && [ -n "$token" ] || die "registry deploy token create failed"
+    kubectl -n "$APP_NAMESPACE" create secret docker-registry "$IMAGE_PULL_SECRET_NAME" \
+      --docker-server="$REGISTRY_HOST" \
+      --docker-username="$username" \
+      --docker-password="$token" \
+      --dry-run=client -o yaml | kubectl apply -f -
+    log "  created $IMAGE_PULL_SECRET_NAME secret in $APP_NAMESPACE"
+  fi
+}
+
+p70_flux() {
+  log "70 flux: install controllers and prepare GitOps secrets"
+  if [ "$FLUX_INSTALL" != "true" ]; then
+    printf '   [skip] FLUX_INSTALL=false\n'
+    return 0
+  fi
+  need flux
+  if [ "$DRY" = 1 ]; then
+    printf '   [dry] install/update Flux source and kustomize controllers\n'
+    return 0
+  fi
+  kubectl create namespace "$FLUX_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  # flux reads KUBECONFIG but ignores KUBECTL_CONTEXT: name the context so it
+  # installs into the cluster this run pinned, not the file's current one.
+  local ctx_flag=""
+  [ -n "$KUBE_RUN_CONTEXT" ] && ctx_flag="--context '$KUBE_RUN_CONTEXT' "
+  kubectl -n "$FLUX_NAMESPACE" get deployment source-controller >/dev/null 2>&1 \
+    || run_cmd "flux install --components=source-controller,kustomize-controller --namespace '$FLUX_NAMESPACE'${ctx_flag}"
+  kubectl -n "$FLUX_NAMESPACE" rollout status deployment/source-controller --timeout=5m
+  kubectl -n "$FLUX_NAMESPACE" rollout status deployment/kustomize-controller --timeout=5m
+}
+
+p80_push() {
+  log "80 push-infra: optional infra repo push to $GITLAB_URL/$PROJECT_NAMESPACE/$PROJECT_NAME"
+  if [ "$PUSH_INFRA_REPO" != "true" ]; then
+    printf '   [skip] PUSH_INFRA_REPO=false\n'
+    return 0
+  fi
+  [ "$DRY" = 1 ] && { printf '   [dry] commit + push %s\n' "$GIT_BRANCH"; return 0; }
+  [ -n "$ADMIN_PAT" ] || mkpat
+  cd "$REPO_DIR"
+  git rev-parse --git-dir >/dev/null 2>&1 || git init -q -b "$GIT_BRANCH"
+  git config user.name >/dev/null 2>&1 || git config user.name "example-bootstrap"
+  git config user.email >/dev/null 2>&1 || git config user.email "example-bootstrap@localhost"
+  git add -A
+  git diff --staged --quiet || git -c commit.gpgsign=false commit -q -m "bootstrap: converge demo infrastructure"
+  git remote remove origin >/dev/null 2>&1 || true
+  git remote add origin "${GITLAB_URL}/${PROJECT_NAMESPACE}/${PROJECT_NAME}.git"
+  auth_url="http://${GITLAB_ADMIN_USER}:${ADMIN_PAT}@${GITLAB_LB_IP}/${PROJECT_NAMESPACE}/${PROJECT_NAME}.git"
+  git -c http.extraHeader="Host: ${GITLAB_HOST}" fetch --prune "$auth_url" "refs/heads/${GIT_BRANCH}:refs/remotes/origin/${GIT_BRANCH}" || true
+  if git rev-parse --verify "refs/remotes/origin/${GIT_BRANCH}" >/dev/null 2>&1 &&
+     ! git merge-base --is-ancestor "refs/remotes/origin/${GIT_BRANCH}" HEAD; then
+    git -c commit.gpgsign=false rebase "refs/remotes/origin/${GIT_BRANCH}" || {
+      git rebase --abort
+      git -c commit.gpgsign=false merge --no-edit "refs/remotes/origin/${GIT_BRANCH}"
+    }
+  fi
+  git -c http.extraHeader="Host: ${GITLAB_HOST}" push \
+    --force-with-lease="refs/heads/${GIT_BRANCH}:$(git rev-parse "refs/remotes/origin/${GIT_BRANCH}" 2>/dev/null || echo '')" \
+    "$auth_url" \
+    "HEAD:${GIT_BRANCH}"
+  log "  pushed ${GIT_BRANCH}"
+}
+
+p90_verify() {
+  log "90 verify: DNS, GitLab, runner, Flux controllers, secrets"
+  wait_gitlab
+  if [ "$DRY" = 1 ]; then
+    printf '   [dry] verify local DNS, runners, Flux, image pull secret\n'
+    return 0
+  fi
+  for host in "$GITLAB_HOST" "$REGISTRY_HOST"; do
+    log "  resolving ${host} from host"
+    getent hosts "$host" >/dev/null 2>&1 || warn "host resolver does not yet know $host; run $ROOT_COMMANDS_FILE"
+  done
+  if [ "$EXTERNALDNS_ENABLED" = "true" ]; then
+    log "  records published for ${LOCAL_DOMAIN}"
+    local keys
+    keys="$(kubectl -n "$DNS_NAMESPACE" exec etcd-0 -- \
+      etcdctl --endpoints=http://127.0.0.1:2379 get /skydns --prefix --keys-only 2>/dev/null || true)"
+    if [ -n "$keys" ]; then
+      printf '%s\n' "$keys" | sed -n '1,15p'
+    else
+      warn "no records in etcd yet: kubectl -n $DNS_NAMESPACE logs deployment/external-dns"
+    fi
+    if command -v dig >/dev/null 2>&1; then
+      local answered
+      answered="$(dig +short "@${NODE_IP}" -p "${DNS_NODE_PORT}" "$GITLAB_HOST" | head -n1)"
+      [ -n "$answered" ] || warn "CoreDNS did not answer for ${GITLAB_HOST} on ${NODE_IP}:${DNS_NODE_PORT}"
+      [ "$answered" = "$GITLAB_LB_IP" ] \
+        || warn "${GITLAB_HOST} resolves to ${answered:-nothing}, expected the edge address ${GITLAB_LB_IP}: rerun phase 20 (Corefile) and the host config"
+    fi
+  fi
+  if [ "$CILIUM_L2_ENABLED" = "true" ] && [ "$K3S_CNI" = cilium ]; then
+    log "  Cilium L2: pool ${LB_POOL_NAME}, edge address ${GATEWAY_LB_IP}"
+    kubectl get ciliumloadbalancerippools.cilium.io,ciliuml2announcementpolicies.cilium.io \
+      "$LB_POOL_NAME" 2>/dev/null \
+      || warn "L2 pool/policy '$LB_POOL_NAME' is missing; rerun phase 15"
+    # k3s svclb pods would still bind the node's hostPorts next to the pool IP,
+    # and a lingering servicelb entry in /etc/rancher/k3s/config.yaml recreates
+    # them on every k3s start.
+    if kubectl -n kube-system get pods -o name 2>/dev/null | grep -q svclb-; then
+      warn "k3s svclb pods are still running: disable servicelb in /etc/rancher/k3s/config.yaml, restart k3s, then bash $REPO_DIR/scripts/cleanup-k3s-servicelb.sh"
+    fi
+  fi
+  kubectl get gatewayclass 2>/dev/null || true
+  kubectl -n "$GITLAB_NAMESPACE" get gateway 2>/dev/null || true
+  kubectl -n "$GITLAB_NAMESPACE" get svc -l io.cilium.gateway/owning-gateway -o wide 2>/dev/null || true
+  curl --noproxy '*' --resolve "${GITLAB_HOST}:80:${GITLAB_LB_IP}" -fsS "${GITLAB_URL}/-/readiness" >/dev/null
+  kubectl -n "$GITLAB_NAMESPACE" get deploy gitlab-gitlab-runner || true
+  if [ "$FLUX_INSTALL" = "true" ]; then
+    kubectl -n "$FLUX_NAMESPACE" get deployment source-controller kustomize-controller || true
+  fi
+  kubectl -n "$APP_NAMESPACE" get secret "$IMAGE_PULL_SECRET_NAME" || true
+  log "  GitLab: $GITLAB_URL"
+  log "  Registry: $REGISTRY_URL"
+  log "  Project: ${GITLAB_URL}/${PROJECT_NAMESPACE}/${PROJECT_NAME}"
+}
+
+# Every cluster teardown step is fire-and-forget: no `flux uninstall` (it
+# garbage-collects through GitLab-hosted sources and blocks forever once
+# GitLab is unreachable), no `helm --wait`, and each command is bounded by
+# `timeout` so the teardown can never hang.
+uninstall_cluster() {
+  log "uninstall: cluster (Flux, GitLab, external deps, local-dns, secrets)"
+  # Flux controllers + their namespace + any reconciled GitOps objects.
+  run_cmd "timeout 60 kubectl delete namespace '$FLUX_NAMESPACE' --ignore-not-found --wait=false || true"
+  # GitLab chart (webservice, shell, registry, runner, Envoy gateway, ...).
+  run_cmd "timeout 120 helm -n '$GITLAB_NAMESPACE' uninstall gitlab 2>/dev/null || true"
+  # GitLab external deps from phase 30 (CloudNativePG, Valkey, Garage). The
+  # chart's teardown script is best effort (it can stall on kubectl waits and
+  # leave releases behind); the plain helm unloads afterwards guarantee removal.
+  if [ -f "$CHART_CACHE_DIR/scripts/dev_dependencies.sh" ]; then
+    run_cmd "timeout 60 env NAMESPACE='$GITLAB_NAMESPACE' bash '$CHART_CACHE_DIR/scripts/dev_dependencies.sh' teardown 2>/dev/null || true"
+  fi
+  run_cmd "timeout 60 helm -n '$GITLAB_NAMESPACE' uninstall dev-cnpg dev-valkey dev-garage 2>/dev/null || true"
+  # Gateway API CRDs the bootstrap applied (shared, so best effort).
+  run_cmd "timeout 60 helm -n kube-system uninstall gateway-api-crd 2>/dev/null || true"
+  # Cilium's L2 pool + announcement policy are cluster-scoped, created outside
+  # the helm release, and the CRDs survive the uninstall: delete them first.
+  run_cmd "timeout 30 kubectl delete ciliuml2announcementpolicies.cilium.io '$LB_POOL_NAME' --ignore-not-found 2>/dev/null || true"
+  run_cmd "timeout 30 kubectl delete ciliumloadbalancerippools.cilium.io '$LB_POOL_NAME' --ignore-not-found 2>/dev/null || true"
+  run_cmd "timeout 60 helm -n kube-system uninstall cilium 2>/dev/null || true"
+  # ExternalDNS + the whole local-dns stack (etcd, CoreDNS and their PVCs).
+  run_cmd "timeout 60 helm -n '$DNS_NAMESPACE' uninstall external-dns 2>/dev/null || true"
+  run_cmd "timeout 60 kubectl delete namespace '$DNS_NAMESPACE' --ignore-not-found --wait=false || true"
+  # Namespaces left behind by the charts (removes remaining PVCs/secrets).
+  run_cmd "timeout 60 kubectl delete namespace '$GITLAB_NAMESPACE' --ignore-not-found --wait=false || true"
+  # Image pull secret lives in the shared default namespace: remove just the secret.
+  run_cmd "timeout 30 kubectl -n '$APP_NAMESPACE' delete secret '$IMAGE_PULL_SECRET_NAME' --ignore-not-found || true"
+  # Local generated artifacts.
+  run_cmd "rm -f '$REPO_DIR/.bootstrap-pid' '$ROOT_COMMANDS_FILE'"
+}
+
+# Namespaces can sit in Terminating forever when finalizers belong to the
+# controllers that were just deleted (Flux, CloudNativePG). Strip those
+# known-stuck finalizers so the API server can finish deleting the namespace.
+uninstall_unstick() {
+  [ "$DRY" = 1 ] && { printf '   [dry] strip finalizers from any stuck namespaces\n'; return 0; }
+  local ns stuck="" pass
+  for ns in "$FLUX_NAMESPACE" "$GITLAB_NAMESPACE" "$DNS_NAMESPACE"; do
+    [ "$(timeout 15 kubectl get ns "$ns" -o jsonpath='{.status.phase}' 2>/dev/null)" = "Terminating" ] && stuck="$stuck $ns"
+  done
+  [ -n "$stuck" ] || return 0
+  # The deleted controllers (Flux, CNPG) leave finalizers on their own CRs;
+  # several passes, because an operator still alive re-adds them when patched.
+  for pass in 1 2 3; do
+    for ns in $stuck; do
+      [ "$(timeout 15 kubectl get ns "$ns" -o jsonpath='{.status.phase}' 2>/dev/null)" = "Terminating" ] || continue
+      [ "$pass" = 1 ] && warn "$ns stuck Terminating; stripping Flux/CloudNativePG finalizers"
+      timeout 60 kubectl -n "$ns" get \
+        gitrepositories.source.toolkit.fluxcd.io,buckets.source.toolkit.fluxcd.io,helmrepositories.source.toolkit.fluxcd.io,\
+kustomizations.kustomize.toolkit.fluxcd.io,helmevents.helm.toolkit.fluxcd.io,\
+imagepolicies.image.toolkit.fluxcd.io,imagerepositories.image.toolkit.fluxcd.io,\
+alerts.notification.toolkit.fluxcd.io,receivers.notification.toolkit.fluxcd.io,\
+clusters.postgresql.cnpg.io -o name 2>/dev/null |
+        xargs -r -n1 -I{} timeout 15 kubectl -n "$ns" patch {} --type=merge -p '{"metadata":{"finalizers":null}}' 2>/dev/null || true
+    done
+    sleep 5
+  done
+  printf '   still stuck afterwards? finish with:\n'
+  printf '     kubectl get ns NAME -o json | jq ".spec.finalizers=[\\"foreground\\"]" | kubectl replace --raw /api/v1/namespaces/NAME/finalize -f -\n'
+}
+
+uninstall_host() {
+  local dropin="/etc/systemd/resolved.conf.d/${LOCAL_DOMAIN//./-}.conf"
+  log "uninstall: host (resolver drop-in, /etc/hosts zone records, root marker)"
+  if [ "$DRY" != 1 ] && [ -z "$SUDO" ]; then
+    warn "host config revert needs root; cluster parts above are done. For a full nuke (incl. k3s): sudo scripts/teardown-k3s.sh"
+    return 0
+  fi
+  # Glob drops the current zone's marker and any older-zone leftovers
+  # (rm -f also exits 0 when the glob matches nothing).
+  run_cmd "$SUDO rm -f '$dropin' /etc/*-bootstrap-root"
+  run_cmd "$SUDO sed -i.bak '/${LOCAL_DOMAIN}/d' /etc/hosts"
+  run_cmd "$SUDO systemctl restart systemd-resolved >/dev/null 2>&1 || true"
+}
+
+# Bounded wait so the final summary reflects reality; namespaces stuck in
+# Terminating are handled by uninstall_unstick afterwards, never waited on.
+uninstall_wait_released() {
+  [ "$DRY" = 1 ] && { printf '   [dry] wait (bounded) for namespaces to delete\n'; return 0; }
+  log "  waiting for namespaces to delete (bounded, never hangs)"
+  timeout 240 kubectl wait --for=delete namespace "$GITLAB_NAMESPACE" "$DNS_NAMESPACE" --timeout=220s >/dev/null 2>&1 ||
+    warn "some namespaces are still terminating; continuing"
+}
+
+# Resolve this run's cluster access up front: --only/--from skip phase 10, which is
+# where the merge and the pin otherwise happen.
+pin_kube_context
+
+if [ "$UNINSTALL" = 1 ]; then
+  if [ "$DRY" != 1 ] && [ "$YES" != 1 ]; then
+    if [ -t 0 ]; then
+      printf '\033[1;33mThis DESTROYS the GitLab demo cluster and reverts host config. Proceed? [y/N] \033[0m'
+      read -r ans
+      case "$ans" in y|Y|yes|YES) : ;; *) die "aborted" ;; esac
+    else
+      die "refusing to uninstall non-interactively; pass --yes (or --dry-run to preview)"
+    fi
+  fi
+  uninstall_cluster
+  uninstall_wait_released
+  uninstall_unstick
+  uninstall_host
+  if [ "$UNINSTALL_K3S" = 1 ]; then
+    log "uninstall: k3s (via scripts/teardown-k3s.sh)"
+    run_cmd "$SUDO bash '$REPO_DIR/scripts/teardown-k3s.sh'"
+  fi
+  log "uninstall complete. Reinstall with: ./bootstrap.sh  (or ./bootstrap-all.sh)"
+  exit 0
+fi
+
+for phase in "${PHASES[@]}"; do
+  id="${phase%%:*}"
+  [ -n "$ONLY" ] && { [ "$id" = "$ONLY" ] || continue; }
+  [ -n "$FROM" ] && { [ "$id" -ge "$FROM" ] 2>/dev/null || continue; }
+  case "$phase" in
+    10:*) p10_k3s_prep ;;
+    15:*) p15_cilium ;;
+    20:*) p20_local_dns ;;
+    30:*) p30_external_deps ;;
+    40:*) p40_gitlab ;;
+    50:*) p50_project ;;
+    60:*) p60_secrets ;;
+    70:*) p70_flux ;;
+    80:*) p80_push ;;
+    90:*) p90_verify ;;
+  esac
+done
+log "done."

@@ -1,0 +1,12 @@
+.env
+.env.*
+config.env
+.bootstrap-cache/
+.bootstrap-values/
+.bootstrap-pid
+.bootstrap-output/
+# Chart tarballs pulled by phase 30 (dev_dependencies.sh): cnpg/valkey/garage
+.external-charts/
+# Local admin kubeconfig copies (never commit cluster credentials)
+k3s.yaml
+kubeconfig

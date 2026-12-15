@@ -1,0 +1,51 @@
+# Cilium on k3s (phase 15), per the official recipe:
+# https://docs.cilium.io/en/stable/installation/k3s/
+# k3s runs on this host, so the agent talks to the local API directly.
+k8sServiceHost: 127.0.0.1
+k8sServicePort: 6443
+# No cni.confPath/binPath overrides on purpose: k3s >= 1.31.x no longer writes
+# a [cni] section into its managed containerd config, so the CRI reads its
+# defaults (/etc/cni/net.d, /opt/cni/bin) and would never see files in
+# /var/lib/rancher/k3s/agent/etc/cni/net.d ("cni plugin not initialized",
+# node NotReady). Cilium's k3s docs likewise stopped overriding these paths.
+ipam:
+  operator:
+    # Match the k3s default pod CIDR; flannel is disabled, so Cilium owns it.
+    clusterPoolIPv4PodCIDRList:
+      - "${CILIUM_POD_CIDR}"
+# Cilium's Gateway API implementation (embedded Envoy, controller name
+# io.cilium/gateway-controller). Each Gateway gets its own LoadBalancer Service
+# and an address from the LB IPAM pool (cilium/l2.yaml), so the listeners
+# (80, 2222) are reachable on a dedicated IP instead of the node's hostPorts.
+# Phase 10's root commands disable k3s ServiceLB in cilium mode: both would
+# write status.loadBalancer and ServiceLB would keep grabbing hostPort 80.
+gatewayAPI:
+  enabled: true
+# L2 announcements (the built-in MetalLB equivalent): the leader node answers
+# ARP for the pool addresses on the LAN interface, which is what makes them
+# reachable from the workstation. Cilium's LB IPAM is already on by default
+# (enable-lb-ipam + default-lb-service-ipam=lbipam), so this flag is the only
+# missing piece. CiliumLoadBalancerIPPool + CiliumL2AnnouncementPolicy come
+# from cilium/l2.yaml; see CILIUM_L2_ENABLED / LB_* / GATEWAY_LB_IP in
+# config.example.env. false hands LoadBalancer Services back to ServiceLB.
+l2announcements:
+  enabled: ${CILIUM_L2_ENABLED}
+# Single node: the operator's metrics/health endpoints use hostPorts (9234,
+# 9963), so a second replica can never schedule on the same host.
+operator:
+  replicas: 1
+# Cilium owns the Service data path (Cilium >=1.20 needs this explicit; the
+# old "default" auto-detect was removed). Phase 10's root commands install
+# k3s with --disable kube-proxy / disable: kube-proxy to match.
+kubeProxyReplacement: true
+# k3s ships without Kubernetes NetworkPolicy support (--disable-network-policy
+# in K3S_SERVER_EXEC); a host firewall with no policies only risks blocking
+# host<->pod traffic (k3s docs recipe disables it too).
+hostFirewall:
+  enabled: false
+hubble:
+  enabled: true
+  relay:
+    enabled: true
+  ui:
+    enabled: ${CILIUM_HUBBLE_UI}

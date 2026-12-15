@@ -1,0 +1,100 @@
+global:
+  edition: ce
+  hosts:
+    domain: ${LOCAL_DOMAIN}
+    https: false
+    # Address clients actually reach GitLab on: the Cilium L2 pool IP in cilium
+    # mode (see GATEWAY_LB_IP), the node IP when k3s ServiceLB still owns
+    # LoadBalancer Services. Must match the Gateway address below.
+    externalIP: ${GITLAB_LB_IP}
+    ssh: ${GITLAB_HOST}
+  shell:
+    port: ${GITLAB_SSH_PORT}
+  ingress:
+    enabled: false
+    configureCertmanager: false
+    provider: nginx
+  gatewayApi:
+    enabled: true
+    installEnvoy: ${GATEWAY_INSTALL_ENVOY}
+    configureEnvoy: ${GATEWAY_CONFIGURE_ENVOY}
+    configureCertmanager: false
+    httpToHttpsRedirect: false
+    externalTlsTermination: false
+  appConfig:
+    enableUsagePing: false
+    enableSeatLink: false
+    gitlab_kas:
+      enabled: false
+  kas:
+    enabled: false
+  pages:
+    enabled: false
+  registry:
+    tls:
+      enabled: false
+    api:
+      protocol: http
+  workspaces:
+    enabled: false
+
+installCertmanager: false
+certmanager-issuer:
+  email: ci@example.com
+
+nginx-ingress:
+  enabled: false
+nginx-ingress-geo:
+  enabled: false
+traefik:
+  install: false
+haproxy:
+  install: false
+prometheus:
+  install: false
+gitlab-zoekt:
+  install: false
+openbao:
+  install: false
+ai-gateway:
+  install: false
+
+gatewayApiResources:
+  # class/installEnvoy follow GATEWAY_PROVIDER (bootstrap.sh): the chart
+  # manages the GatewayClass + Envoy data plane only in envoy mode; in cilium
+  # mode the Gateway points at the class the Cilium operator creates.
+  class:
+    enabled: ${GATEWAY_CLASS_ENABLED}
+    name: ${GATEWAY_CLASS_NAME}
+  gateway:
+    # Cilium's Gateway API implementation turns this into the LoadBalancer
+    # address of the Gateway's Service (annotation io.cilium/lb-ipam-ips), so
+    # the IP must come from the CiliumLoadBalancerIPPool created in phase 15.
+    # In ServiceLB mode it is the node IP, which is what klipper-lb binds.
+    addresses:
+      - type: IPAddress
+        value: "${GITLAB_LB_IP}"
+    protocol: HTTP
+  # HTTP-only mode: Envoy Gateway rejects the chart's section-scoped
+  # ClientTrafficPolicies when listeners share port 80, so escaped-slash
+  # handling must be set gateway-wide. Without KeepUnchanged, /api/v4
+  # project lookups like /projects/group%2Fproject get unescaped to a
+  # literal slash and stop resolving (phase 50 "project create failed").
+  # Ignored in cilium mode (no Envoy Gateway policies are rendered).
+  envoy:
+    clientTrafficPolicySpec:
+      path:
+        escapedSlashesAction: KeepUnchanged
+
+gitlab-runner:
+  install: ${GITLAB_RUNNER_INSTALL}
+  concurrent: ${GITLAB_RUNNER_CONCURRENT}
+  rbac:
+    create: true
+  runners:
+    config: |
+      [[runners]]
+        [runners.kubernetes]
+          namespace = "{{ default .Release.Namespace .Values.runners.jobNamespace }}"
+          image = "alpine:3.21"
+          privileged = false

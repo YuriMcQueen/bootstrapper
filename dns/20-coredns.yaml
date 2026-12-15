@@ -1,0 +1,158 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: coredns
+  namespace: ${DNS_NAMESPACE}
+  labels:
+    app: coredns
+    example.io/role: dns
+data:
+  Corefile: |
+      .:53 {
+          errors
+          health :8080
+          ready :8181
+          # Static infrastructure names. CoreDNS runs `hosts` before `etcd`, so
+          # these always win over ExternalDNS for the same name. fallthrough is
+          # required: this block serves "." and unmatched names must continue on.
+          # The address is the edge entrypoint (Cilium L2 pool IP, or the node
+          # IP while k3s ServiceLB owns LoadBalancer Services) and must match
+          # what the host pins in /etc/hosts: image pulls for this very stack
+          # depend on it, before ExternalDNS has anything to publish.
+          hosts {
+              ${GITLAB_LB_IP} ${GITLAB_HOST} ${REGISTRY_HOST}
+              ttl 30
+              fallthrough
+          }
+          # Dynamic records published by ExternalDNS into etcd (skydns layout).
+          # Intentionally no fallthrough: this server is authoritative for
+          # ${LOCAL_DOMAIN}, so unknown names answer NXDOMAIN instead of being
+          # forwarded to kube-dns, which forwards the zone straight back here.
+          etcd ${LOCAL_DOMAIN} {
+              path /skydns
+              endpoint http://etcd.${DNS_NAMESPACE}.svc.cluster.local:2379
+              stubzones
+          }
+          prometheus :9153
+          forward . /etc/resolv.conf
+          cache 30
+          loop
+          reload
+          loadbalance
+      }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: coredns
+  namespace: ${DNS_NAMESPACE}
+  labels:
+    app: coredns
+    example.io/role: dns
+spec:
+  selector:
+    app: coredns
+  ports:
+    - name: dns
+      port: 53
+      protocol: UDP
+      targetPort: dns
+      nodePort: ${DNS_NODE_PORT}
+    - name: dns-tcp
+      port: 53
+      protocol: TCP
+      targetPort: dns-tcp
+      nodePort: ${DNS_NODE_PORT}
+    - name: metrics
+      port: 9153
+      protocol: TCP
+      targetPort: metrics
+  type: NodePort
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: coredns
+  namespace: ${DNS_NAMESPACE}
+  labels:
+    app: coredns
+    example.io/role: dns
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: coredns
+  template:
+    metadata:
+      labels:
+        app: coredns
+        example.io/role: dns
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: coredns
+          image: coredns/coredns:1.12.1
+          args:
+            - -conf
+            - /etc/coredns/Corefile
+          ports:
+            - name: dns
+              containerPort: 53
+              protocol: UDP
+            - name: dns-tcp
+              containerPort: 53
+              protocol: TCP
+            - name: metrics
+              containerPort: 9153
+              protocol: TCP
+            - name: health
+              containerPort: 8080
+              protocol: TCP
+            - name: ready
+              containerPort: 8181
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+              scheme: HTTP
+            initialDelaySeconds: 60
+            timeoutSeconds: 5
+            failureThreshold: 5
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 8181
+              scheme: HTTP
+            initialDelaySeconds: 5
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              add:
+                - NET_BIND_SERVICE
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: config
+              mountPath: /etc/coredns
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: coredns
+            items:
+              - key: Corefile
+                path: Corefile
+        - name: tmp
+          emptyDir: {}

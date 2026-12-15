@@ -1,0 +1,129 @@
+# Key/value store for ExternalDNS (provider: coredns) and the `etcd` plugin of
+# the local-dns CoreDNS. Records live under /skydns/<reversed-domain>.
+#
+# Rendered by bootstrap.sh phase 20 with DNS_VARS:
+#   DNS_NAMESPACE, ETCD_IMAGE, ETCD_STORAGE_SIZE
+#
+# The $(HOSTNAME) / $(SERVICE_NAME) / $(K8S_NAMESPACE) references are Kubernetes
+# expansions, not envsubst variables: keep them out of DNS_VARS.
+# No storageClassName on purpose: the cluster default StorageClass is used.
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: etcd
+  namespace: ${DNS_NAMESPACE}
+  labels:
+    app: etcd
+    example.io/role: dns
+spec:
+  type: ClusterIP
+  clusterIP: None
+  # external-dns must reach the member while the pod is still starting.
+  publishNotReadyAddresses: true
+  ports:
+    - name: etcd-client
+      port: 2379
+      targetPort: 2379
+    - name: etcd-server
+      port: 2380
+      targetPort: 2380
+  selector:
+    app: etcd
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: etcd
+  namespace: ${DNS_NAMESPACE}
+  labels:
+    app: etcd
+    example.io/role: dns
+spec:
+  serviceName: etcd
+  replicas: 1
+  selector:
+    matchLabels:
+      app: etcd
+  template:
+    metadata:
+      labels:
+        app: etcd
+        example.io/role: dns
+      annotations:
+        serviceName: etcd
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: etcd
+          image: ${ETCD_IMAGE}
+          command:
+            - /usr/local/bin/etcd
+            - --name=$(HOSTNAME)
+            - --data-dir=/var/lib/etcd
+            - --listen-peer-urls=http://0.0.0.0:2380
+            - --listen-client-urls=http://0.0.0.0:2379
+            - --advertise-client-urls=http://$(HOSTNAME).$(SERVICE_NAME).$(K8S_NAMESPACE).svc.cluster.local:2379
+            - --initial-advertise-peer-urls=http://$(HOSTNAME).$(SERVICE_NAME).$(K8S_NAMESPACE).svc.cluster.local:2380
+            - --initial-cluster=$(HOSTNAME)=http://$(HOSTNAME).$(SERVICE_NAME).$(K8S_NAMESPACE).svc.cluster.local:2380
+            - --initial-cluster-state=new
+            - --auto-compaction-mode=periodic
+            - --auto-compaction-retention=1h
+          env:
+            - name: K8S_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: HOSTNAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: SERVICE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.annotations['serviceName']
+            - name: ETCDCTL_ENDPOINTS
+              value: http://127.0.0.1:2379
+          ports:
+            - name: client
+              containerPort: 2379
+              protocol: TCP
+            - name: peer
+              containerPort: 2380
+              protocol: TCP
+          readinessProbe:
+            # The etcd image is shell-less (no /bin/sh), so invoke etcdctl
+            # directly. ETCDCTL_ENDPOINTS is already set in the container env;
+            # exec probes inherit it. No shell redirection: exec has no shell.
+            exec:
+              command:
+                - /usr/local/bin/etcdctl
+                - endpoint
+                - health
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: 2379
+            initialDelaySeconds: 20
+            periodSeconds: 20
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/etcd
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: ${ETCD_STORAGE_SIZE}
