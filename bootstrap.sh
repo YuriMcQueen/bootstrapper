@@ -75,6 +75,15 @@ GITLAB_CHART_VERSION="${GITLAB_CHART_VERSION:-10.6.4}"
 GITLAB_CHART_REF="${GITLAB_CHART_REF:-v${GITLAB_CHART_VERSION}}"
 GITLAB_CHART_REPO="${GITLAB_CHART_REPO:-https://gitlab.com/gitlab-org/charts/gitlab.git}"
 GITLAB_CHART_CACHE_DIR="${GITLAB_CHART_CACHE_DIR:-.bootstrap-cache/gitlab-charts}"
+# The GitLab chart's own dev_dependencies.sh (phase 30) pulls the Garage chart from
+# a git ref through the helm-git plugin, and installs that plugin with
+# `--verify=false` - a flag only helm 4 accepts. helm 3 rejects it, the script runs
+# `set -eo pipefail`, and phase 30 dies on an unrelated-looking flag error with
+# Garage uninstalled and no dependency values written. Upstream skips the plugin
+# install when the plugin is already there, so bootstrap installs it first, without
+# the flag. Set false to leave helm untouched and patch the vendored script instead.
+GITLAB_HELM_GIT_FIX="${GITLAB_HELM_GIT_FIX:-true}"
+GITLAB_HELM_GIT_PLUGIN_URL="${GITLAB_HELM_GIT_PLUGIN_URL:-https://github.com/aslafy-z/helm-git}"
 GITLAB_SSH_PORT="${GITLAB_SSH_PORT:-2222}"
 GITLAB_RUNNER_INSTALL="${GITLAB_RUNNER_INSTALL:-true}"
 GITLAB_RUNNER_CONCURRENT="${GITLAB_RUNNER_CONCURRENT:-2}"
@@ -87,11 +96,30 @@ K3S_INSTALL_URL="${K3S_INSTALL_URL:-https://get.k3s.io}"
 K3S_SERVER_EXEC="${K3S_SERVER_EXEC:---disable traefik}"
 K3S_GATEWAY_API_VERSION="${K3S_GATEWAY_API_VERSION:-v1.2.1}"
 K3S_WAIT_TIMEOUT="${K3S_WAIT_TIMEOUT:-300}"
+# Pin the address k3s advertises for this node (scripts/pin-k3s-node-ip.sh writes
+# `node-ip` into /etc/rancher/k3s/config.yaml). Unpinned, k3s advertises whatever
+# address the kernel picks at start time, so a reboot onto a second interface - or
+# a second NetworkManager profile carrying its own static address - silently moves
+# the node while the host resolver, Cilium and /etc/hosts keep using NODE_IP. Set
+# false only when the node's address genuinely changes between boots.
+K3S_PIN_NODE_IP="${K3S_PIN_NODE_IP:-true}"
 
 NODE_IP="${NODE_IP:-}"
 [ -n "$NODE_IP" ] || NODE_IP="$("$REPO_DIR/scripts/get-host-ip.sh" 2>/dev/null || true)"
 [ -n "$NODE_IP" ] || NODE_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')"
 [ -n "$NODE_IP" ] || die "NODE_IP unset and auto-detect failed"
+
+# NODE_IP is a promise the whole setup keeps, not a guess: the host resolver routes
+# the zone to NODE_IP:DNS_NODE_PORT, Cilium addresses the node with it, and k3s
+# advertises it. Warn when this host does not own it; the usual cause is a second
+# interface or NetworkManager profile with its own static address, which wins the
+# boot race whenever node-ip is unpinned (K3S_PIN_NODE_IP). Warn rather than die:
+# a run without root only writes the root script, which may be copied to a node
+# that does own the address.
+if [ "$DRY" != 1 ] && ! ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | grep -q "^${NODE_IP}/"; then
+  warn "NODE_IP=$NODE_IP is not an address on this host ($(ip -4 -o addr show scope global 2>/dev/null | awk '{printf "%s@%s ", $4, $2}'))"
+  warn "   k3s will advertise a different address and the zone will look dead: bash $REPO_DIR/scripts/check-node-ip.sh"
+fi
 
 LOCAL_DOMAIN="${LOCAL_DOMAIN#gitlab.}"
 GITLAB_HOST="${GITLAB_HOST:-gitlab.${LOCAL_DOMAIN}}"
@@ -118,7 +146,22 @@ ETCD_IMAGE="${ETCD_IMAGE:-quay.io/coreos/etcd:v3.5.15}"
 ETCD_STORAGE_SIZE="${ETCD_STORAGE_SIZE:-1Gi}"
 FLUX_INSTALL="${FLUX_INSTALL:-true}"
 PUSH_INFRA_REPO="${PUSH_INFRA_REPO:-false}"
-AGE_KEY_PATH="${AGE_KEY_PATH:-$HOME/.config/sops/age/keys.txt}"
+# Flux/SOPS decrypt key. This has to be the *operator's* key file, which is also what
+# their own `sops` reads by default: phases 10-40 require root, so bootstrap usually
+# runs under sudo where $HOME is /root. The plain `$HOME/...` default would then mint a
+# second key no local `sops` can find, and anything encrypted with the first stops
+# decrypting. Resolve the invoking user's home the same way the kubeconfig helper does.
+# An explicit value is used verbatim, so prefer an absolute path in config.env.
+AGE_KEY_PATH="${AGE_KEY_PATH:-}"
+if [ -z "$AGE_KEY_PATH" ]; then
+  _age_home=""
+  if [ "$(id -u)" = 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+    _age_home="$(getent passwd "$SUDO_USER" | cut -d: -f6)"
+  fi
+  [ -n "$_age_home" ] || _age_home="$HOME"
+  AGE_KEY_PATH="$_age_home/.config/sops/age/keys.txt"
+  unset _age_home
+fi
 
 # Cluster access: the cluster/user/context names scripts/install-kubeconfig.sh
 # merges this k3s into under the operator's kubeconfig. Deliberately not k3s's own
@@ -413,6 +456,25 @@ ensure_k3s() {
   esac
 }
 
+# The address the cluster registered for this node, against the one config.env
+# pins. They disagree when k3s started while a different interface held the host's
+# address: the zone's NodePort, Cilium's node addressing and the API's serving cert
+# all moved with it, while the host still routes the zone to NODE_IP:DNS_NODE_PORT.
+# Phase 10 restarts k3s with node-ip pinned, which moves it back, so this warns
+# here and phase 90 is the one that refuses to call the run good.
+check_node_identity() {
+  [ "$DRY" = 1 ] && return 0
+  local registered
+  registered="$(kubectl get nodes \
+    -o jsonpath='{range .items[*]}{.status.addresses[?(@.type=="InternalIP")].address}{"\n"}{end}' 2>/dev/null \
+    | head -n1)"
+  if [ -z "$registered" ] || [ "$registered" = "$NODE_IP" ]; then
+    return 0
+  fi
+  warn "the node registers as $registered, not NODE_IP=$NODE_IP: phase 10 restarts k3s with node-ip pinned, which re-registers it on $NODE_IP"
+  warn "   if this host no longer owns $NODE_IP, update NODE_IP in $CONFIG_FILE and rerun; to repair by hand: sudo bash $REPO_DIR/scripts/fix-node-ip.sh"
+}
+
 p10_k3s_prep() {
   log "10 k3s-prep: k3s detect/install, cluster access, registry, Traefik conflict, root host config"
   for c in git curl jq envsubst python3; do need "$c"; done
@@ -441,6 +503,9 @@ p10_k3s_prep() {
     write_root_commands
     chmod 0755 "$ROOT_COMMANDS_FILE" || true
     warn "k3s needs a root step (install/start or kubeconfig refresh); this run cannot elevate: sudo $ROOT_COMMANDS_FILE"
+    # The root script pins node-ip; say now if this host cannot honour it, instead
+    # of letting the operator discover it as a k3s that will not start.
+    check_node_identity
     return 0
   fi
 
@@ -451,6 +516,10 @@ p10_k3s_prep() {
   kubectl auth can-i get nodes >/dev/null 2>&1 \
     || die "kubectl cannot reach k3s${KUBE_RUN_CONTEXT:+ as context $KUBE_RUN_CONTEXT}; run scripts/install-kubeconfig.sh or check /etc/rancher/k3s/k3s.yaml"
   helm version >/dev/null || die "helm failed"
+
+  # Before writing anything to the host: the address the cluster knows the node by
+  # has to be the one the host config is about to pin into resolved and /etc/hosts.
+  check_node_identity
 
   if ! kubectl get crd gateways.gateway.networking.k8s.io >/dev/null 2>&1; then
     die "Gateway API CRD missing; set K3S_GATEWAY_API_VERSION (or apply the Gateway API CRDs) so k3s serves gateways.gateway.networking.k8s.io"
@@ -557,7 +626,8 @@ PY
 # disable: kube-proxy in cilium mode (Cilium's kubeProxyReplacement owns the
 # Service data path) plus servicelb when Cilium announces the LoadBalancer IPs
 # from its L2 pool. An envoy/ServiceLB run removes those entries again.
-K3S_CNI='${K3S_CNI}' CILIUM_L2_ENABLED='${CILIUM_L2_ENABLED}' python3 <<'PY'
+K3S_CNI='${K3S_CNI}' CILIUM_L2_ENABLED='${CILIUM_L2_ENABLED}' \\
+  K3S_PIN_NODE_IP='${K3S_PIN_NODE_IP}' NODE_IP='${NODE_IP}' python3 <<'PY'
 import os
 import pathlib
 
@@ -600,9 +670,32 @@ data["disable"] = disable
 # bootstrap user (and the k3s kubectl wrapper) talk to the API directly.
 data["write-kubeconfig-mode"] = "0644"
 
+# node-ip: advertise the address the host config pins, not whatever the kernel
+# picks at start time (see the same merge in apply_host_config).
+pin = os.environ.get("K3S_PIN_NODE_IP", "true") != "false"
+node_ip = (os.environ.get("NODE_IP") or "").strip()
+if pin and node_ip:
+    data["node-ip"] = node_ip
+    san = data.get("tls-san") or []
+    if isinstance(san, str):
+        san = [san]
+    if node_ip not in san:
+        san.append(node_ip)
+    data["tls-san"] = san
+elif not pin:
+    data.pop("node-ip", None)
+
 path.parent.mkdir(parents=True, exist_ok=True)
 path.write_text(yaml.safe_dump(data, sort_keys=False))
 PY
+
+# k3s refuses to start while node-ip names an address this host does not own:
+# that is the intended loud failure, say what to do about it rather than leave
+# the operator reading a systemd timeout.
+if [ '${K3S_PIN_NODE_IP}' != false ] && ! ip -4 -o addr show scope global 2>/dev/null | awk '{print \$4}' | grep -q '^${NODE_IP}/'; then
+  echo "!! node-ip=${NODE_IP} is not an address on this host: bring up the interface/profile that"
+  echo "!! holds it, or set K3S_PIN_NODE_IP=false and rerun. Repair: bash ${REPO_DIR}/scripts/fix-node-ip.sh"
+fi
 
 # Root talks to the local API through k3s's own admin kubeconfig: it is always
 # this cluster and always current, while the operator's ~/.kube/config may select
@@ -767,7 +860,8 @@ PY
   # disable: kube-proxy in cilium mode (Cilium's kubeProxyReplacement owns the
   # Service data path) plus servicelb when Cilium announces the LoadBalancer
   # IPs from its L2 pool. An envoy/ServiceLB run removes those again.
-  $SUDO env "K3S_CNI=$K3S_CNI" "CILIUM_L2_ENABLED=$CILIUM_L2_ENABLED" python3 - <<'PY'
+  $SUDO env "K3S_CNI=$K3S_CNI" "CILIUM_L2_ENABLED=$CILIUM_L2_ENABLED" \
+    "K3S_PIN_NODE_IP=$K3S_PIN_NODE_IP" "NODE_IP=$NODE_IP" python3 - <<'PY'
 import os
 import pathlib
 
@@ -809,6 +903,26 @@ data["disable"] = disable
 # /etc/rancher/k3s/k3s.yaml defaults to 0600 root; 0644 lets the unprivileged
 # bootstrap user (and the k3s kubectl wrapper) talk to the API directly.
 data["write-kubeconfig-mode"] = "0644"
+
+# node-ip: advertise the address the host config pins, not whatever the kernel
+# picks at start time. Unpinned, a reboot onto a second interface - or a second
+# NetworkManager profile with its own static address - re-registers the node on a
+# new IP while the resolver drop-in, /etc/hosts and Cilium keep using NODE_IP.
+# scripts/pin-k3s-node-ip.sh is the standalone form of this same merge.
+pin = os.environ.get("K3S_PIN_NODE_IP", "true") != "false"
+node_ip = (os.environ.get("NODE_IP") or "").strip()
+if pin and node_ip:
+    data["node-ip"] = node_ip
+    # The serving cert has to cover the address clients reach the API on: k3s adds
+    # the node's address at issue time, but only the one it has at that moment.
+    san = data.get("tls-san") or []
+    if isinstance(san, str):
+        san = [san]
+    if node_ip not in san:
+        san.append(node_ip)
+    data["tls-san"] = san
+elif not pin:
+    data.pop("node-ip", None)
 
 path.parent.mkdir(parents=True, exist_ok=True)
 path.write_text(yaml.safe_dump(data, sort_keys=False))
@@ -915,6 +1029,26 @@ p20_local_dns() {
   apply_root_dns || true
 }
 
+# helm 3 workaround for the vendored dev_dependencies.sh (see GITLAB_HELM_GIT_FIX).
+# Every check before the install is read-only, so a healthy or already-patched setup
+# never touches helm, and helm 4 (which knows --verify) is left alone entirely.
+ensure_helm_git_plugin() {
+  [ "$GITLAB_HELM_GIT_FIX" = "true" ] || return 0
+  local vendored="$CHART_CACHE_DIR/scripts/ci/lib/garage.sh"
+  [ -f "$vendored" ] || return 0
+  grep -q -- '--verify' "$vendored" || return 0
+  case "$(helm version --template '{{.Version}}' 2>/dev/null)" in
+    v3*) ;;
+    *)   return 0 ;;
+  esac
+  # The same guard the vendored script uses: with the plugin present it skips its
+  # own (failing) install, which is the whole point of getting there first.
+  helm plugin ls 2>/dev/null | grep -q helm-git && return 0
+  log "  installing the helm-git plugin (phase 30's Garage step needs it, and asks for it with a helm-4-only flag)"
+  run_cmd "helm plugin install '$GITLAB_HELM_GIT_PLUGIN_URL'" \
+    || warn "helm-git install failed: Garage needs it. By hand: helm plugin install $GITLAB_HELM_GIT_PLUGIN_URL"
+}
+
 p30_external_deps() {
   log "30 external-deps: GitLab chart cache + CloudNativePG + Valkey + Garage"
   run_cmd "helm repo add gitlab https://charts.gitlab.io"
@@ -928,6 +1062,7 @@ p30_external_deps() {
   if [ -f "$DEP_VALUES_FILE" ]; then
     log "  external dependency values already present: $DEP_VALUES_FILE"
   else
+    ensure_helm_git_plugin
     run_cmd "NAMESPACE='$GITLAB_NAMESPACE' bash '$CHART_CACHE_DIR/scripts/dev_dependencies.sh' setup"
   fi
 }
@@ -1045,10 +1180,23 @@ p50_project() {
 
 p60_secrets() {
   log "60 secrets: age key, Flux git auth, registry pull secret"
-  need age
+  # Not a bare `need age`: this is the one prerequisite no package pulls in, and the
+  # error surfaced as three letters with no hint that one apt package provides both
+  # binaries the phase uses (`age` to read, `age-keygen` to mint).
+  command -v age >/dev/null 2>&1 \
+    || die "missing dependency: age (Linux: sudo apt install age || sudo dnf install age; macOS: brew install age). It ships age-keygen too, and sops needs the same key file."
+  log "  age key: $AGE_KEY_PATH"
   if [ ! -s "$AGE_KEY_PATH" ]; then
     run_cmd "mkdir -p \"$(dirname '$AGE_KEY_PATH')\" && age-keygen -o '$AGE_KEY_PATH' 2>/dev/null && chmod 600 '$AGE_KEY_PATH'"
     warn "generated or would generate NEW age key at $AGE_KEY_PATH - back it up"
+  fi
+  # A key minted by root in the operator's home is mode 0600 and root-owned, so their
+  # own sops cannot read it; hand it back. Keys that are already owned are left alone.
+  if [ "$DRY" != 1 ] && [ -f "$AGE_KEY_PATH" ] && [ "$(id -u)" = 0 ] &&
+     [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] &&
+     [ "$(stat -c '%U' "$AGE_KEY_PATH" 2>/dev/null)" = root ]; then
+    run_cmd "chown '$SUDO_USER' '$AGE_KEY_PATH' && chmod 600 '$AGE_KEY_PATH'" \
+      && log "  chowned $AGE_KEY_PATH to $SUDO_USER so your local sops can read it"
   fi
   [ "$DRY" = 1 ] && return 0
 
@@ -1102,8 +1250,13 @@ p70_flux() {
   kubectl create namespace "$FLUX_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
   # flux reads KUBECONFIG but ignores KUBECTL_CONTEXT: name the context so it
   # installs into the cluster this run pinned, not the file's current one.
+  # The separating space belongs INSIDE ctx_flag: the call below interpolates it
+  # straight after a quoted value (`'$FLUX_NAMESPACE'${ctx_flag}`), and without a
+  # leading space the shell fuses the two into one token - flux then gets
+  # `--namespace flux-system--context` plus a bare `k3s-local`, which cobra reports as
+  # the misleading `unknown command "k3s-local" for "flux install"`.
   local ctx_flag=""
-  [ -n "$KUBE_RUN_CONTEXT" ] && ctx_flag="--context '$KUBE_RUN_CONTEXT' "
+  [ -n "$KUBE_RUN_CONTEXT" ] && ctx_flag=" --context '$KUBE_RUN_CONTEXT'"
   kubectl -n "$FLUX_NAMESPACE" get deployment source-controller >/dev/null 2>&1 \
     || run_cmd "flux install --components=source-controller,kustomize-controller --namespace '$FLUX_NAMESPACE'${ctx_flag}"
   kubectl -n "$FLUX_NAMESPACE" rollout status deployment/source-controller --timeout=5m
@@ -1149,6 +1302,16 @@ p90_verify() {
     printf '   [dry] verify local DNS, runners, Flux, image pull secret\n'
     return 0
   fi
+  if ! ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | grep -q "^${NODE_IP}/"; then
+    die "this host does not own NODE_IP=$NODE_IP: the resolver route to ${NODE_IP}:${DNS_NODE_PORT} is dead. Repair: sudo bash $REPO_DIR/scripts/fix-node-ip.sh"
+  fi
+  local registered
+  registered="$(kubectl get nodes \
+    -o jsonpath='{range .items[*]}{.status.addresses[?(@.type=="InternalIP")].address}{"\n"}{end}' 2>/dev/null \
+    | head -n1)"
+  [ -z "$registered" ] || [ "$registered" = "$NODE_IP" ] \
+    || die "the node registers as $registered, not NODE_IP=$NODE_IP: k3s started unpinned or on another address. Repair: sudo bash $REPO_DIR/scripts/fix-node-ip.sh"
+
   for host in "$GITLAB_HOST" "$REGISTRY_HOST"; do
     log "  resolving ${host} from host"
     getent hosts "$host" >/dev/null 2>&1 || warn "host resolver does not yet know $host; run $ROOT_COMMANDS_FILE"

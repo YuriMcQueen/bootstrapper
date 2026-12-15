@@ -23,6 +23,7 @@ This repo is intentionally infra-only. It does not include or deploy a demo app.
   dns/                      # local zone: etcd, CoreDNS, ExternalDNS values
   gitlab/                   # GitLab Helm values template
   scripts/                  # k3s/Cilium install, host IP, host resolver, CoreDNS forward, Gateway CRDs
+                            # check/pin/fix-node-ip.sh + list-node-candidate-profiles.sh: node identity
 ```
 
 ## Requirements
@@ -41,7 +42,8 @@ systemd-resolved.
 The machine should already have:
 
 - `helm`, `git`, `curl`, `jq`, `envsubst`, `python3`
-- `age` (phase 60 creates a key at `AGE_KEY_PATH` when none exists)
+- `age` — `sudo apt install age` (the package provides `age` and `age-keygen`);
+  phase 60 creates a key at `AGE_KEY_PATH` when none exists
 - `flux` CLI
 - passwordless sudo, or root access to run generated root commands
 
@@ -97,6 +99,8 @@ K3S_VERSION=                       # INSTALL_K3S_VERSION, e.g. v1.31.4+k3s1 (emp
 K3S_CNI=cilium                     # cilium: CNI + Gateway API (phase 15); flannel: + Envoy Gateway
 K3S_SERVER_EXEC='--disable traefik --flannel-backend=none --disable-network-policy --disable-kube-proxy --write-kubeconfig-mode 644'
 K3S_GATEWAY_API_VERSION=v1.6.3     # Gateway API CRDs applied when missing (empty = skip)
+K3S_PIN_NODE_IP=true               # pin k3s's node-ip to NODE_IP in /etc/rancher/k3s/config.yaml
+                                   # false = let k3s pick the address at every start (see "Node identity")
 
 # Cilium (phase 15, when K3S_CNI=cilium)
 CILIUM_VERSION=1.20.5
@@ -210,6 +214,38 @@ After phase 10, the host command bundle is generated at:
 ```
 
 If the bootstrap cannot run root operations directly, inspect and run that file as root.
+
+### Node identity
+
+`NODE_IP` is not just where the host sends the zone: phase 10 also writes it as
+k3s's `node-ip` in `/etc/rancher/k3s/config.yaml`, so the address kubelet, Cilium
+and the API's serving certificate advertise is the address the host config uses.
+
+Without that pin k3s asks the kernel which address to advertise, so the answer is
+whichever interface came up first. A reboot onto a second NIC, or onto a second
+NetworkManager profile that carries its own static address, moves the node while
+the resolver drop-in, `/etc/hosts` and `config.env` stay on `NODE_IP` — which
+reads as "DNS broke after a reboot": the zone's NodePort answers on nobody's
+address and k3s loops on `no route to host` dialing its own retired IP.
+
+```bash
+bash scripts/check-node-ip.sh                 # read-only: host, profiles, cluster, zone DNS
+NODE_IP=192.168.1.2 bash scripts/check-node-ip.sh   # check against another address
+sudo bash scripts/fix-node-ip.sh              # put the node back on NODE_IP and pin it
+sudo bash scripts/fix-node-ip.sh --dry-run    # show what it would change
+bash scripts/list-node-candidate-profiles.sh  # every profile that grants a static address
+```
+
+`fix-node-ip.sh` reports every profile that hands the host a static address inside
+`NODE_IP`'s subnet, turns `connection.autoconnect` off for the ones claiming a
+*different* address (they stay usable with `nmcli con up`; `--keep-profiles` only
+reports them), activates the profile that holds `NODE_IP`, pins it, restarts k3s
+and waits for the node to re-register. Pass `--default-route` to also let the
+active profile install the default route (`ipv4.route-metric=-1` in a profile means
+"never", which kills every off-subnet lookup including public DNS — a separate
+fault with the same symptom). Set `K3S_PIN_NODE_IP=false` when the node's address
+genuinely changes between boots; phase 90 then still refuses to call a run good
+while the host and the cluster disagree about `NODE_IP`.
 
 ## Idempotency and reruns
 
