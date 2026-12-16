@@ -186,8 +186,22 @@ FLOCI_RELEASE="${FLOCI_RELEASE:-floci}"
 # because Floci puts this base URL inside its own responses (SQS QueueUrl, presigned
 # S3 URLs). The private zone from phase 20 answers on this host and on the LAN.
 FLOCI_HOST="${FLOCI_HOST:-floci.${LOCAL_DOMAIN}}"
+# The port clients type. The container always listens on 4566 (the chart hardcodes it, only
+# the Service port is configurable) and the Service maps FLOCI_PORT -> 4566.
+#
+# 80 gives a port-less URL (http://floci.example.internal), which is what makes the aws CLI,
+# the web console and a presigned URL look ordinary - at the cost that only a LoadBalancer
+# answers on the client's port 80. With NodePort the client always types a node port of its
+# own (Kubernetes picks it from 30000-32767), so FLOCI_PORT=80 there is only the in-cluster
+# port; phase 45 says so instead of letting you debug a URL that was never reachable.
 FLOCI_PORT="${FLOCI_PORT:-4566}"
-FLOCI_URL="${FLOCI_URL:-http://${FLOCI_HOST}:${FLOCI_PORT}}"
+FLOCI_CONTAINER_PORT="${FLOCI_CONTAINER_PORT:-4566}"
+# Port 80 is implied by http:// and would only confuse a client that has to resolve the
+# host, so it is left out of the derived URL rather than written and stripped again later.
+case "$FLOCI_PORT" in
+  80) FLOCI_URL="${FLOCI_URL:-http://$FLOCI_HOST}" ;;
+  *)  FLOCI_URL="${FLOCI_URL:-http://${FLOCI_HOST}:${FLOCI_PORT}}" ;;
+esac
 # LoadBalancer type by default: Cilium takes the address from the L2 pool announced in
 # phase 15 and validates it is unused; ExternalDNS then points FLOCI_HOST at whatever
 # address it got, so the URL above never has to change. Set an IPv4 here to pin one
@@ -395,7 +409,7 @@ VALUES_VARS="LOCAL_DOMAIN GITLAB_HOST REGISTRY_HOST NODE_IP GITLAB_LB_IP GITLAB_
 # floci/values.yaml is a chart-values file, so these are the only names it may use.
 # FLOCI_SERVICE_ANNOTATIONS is not a config key: ensure_floci() builds the YAML block
 # (ExternalDNS hostname + optional pinned pool address) and exports it here.
-FLOCI_VARS="FLOCI_IMAGE FLOCI_IMAGE_VERSION FLOCI_IMAGE_VARIANT FLOCI_URL FLOCI_DEFAULT_REGION FLOCI_DEFAULT_ACCOUNT_ID FLOCI_STORAGE_MODE FLOCI_LAMBDA_EXECUTOR FLOCI_LAMBDA_NAMESPACE FLOCI_PERSISTENCE FLOCI_STORAGE_SIZE FLOCI_SERVICE_TYPE FLOCI_PORT FLOCI_NAMESPACE FLOCI_SERVICE_ANNOTATIONS"
+FLOCI_VARS="FLOCI_IMAGE FLOCI_IMAGE_VERSION FLOCI_IMAGE_VARIANT FLOCI_URL FLOCI_DEFAULT_REGION FLOCI_DEFAULT_ACCOUNT_ID FLOCI_STORAGE_MODE FLOCI_LAMBDA_EXECUTOR FLOCI_LAMBDA_NAMESPACE FLOCI_PERSISTENCE FLOCI_STORAGE_SIZE FLOCI_SERVICE_TYPE FLOCI_PORT FLOCI_CONTAINER_PORT FLOCI_NAMESPACE FLOCI_SERVICE_ANNOTATIONS"
 
 # envsubst only reads the exported environment. The `${VAR:-default}` values set
 # above (ETCD_IMAGE, ETCD_STORAGE_SIZE, EXTERNAL_DNS_OWNER_ID, NODE_IP fallback…)
@@ -1240,9 +1254,11 @@ floci_seed_tf_backend() {
   # The AWS CLI refuses to sign a request without credentials and Floci accepts any
   # non-empty secret, but the key's 12 digits ARE the account the objects live in, so it
   # has to be FLOCI_DEFAULT_ACCOUNT_ID - the same account the chart configures. Talking to
-  # 127.0.0.1 keeps the seeding independent of the Service and the DNS record.
+  # 127.0.0.1 keeps the seeding independent of the Service and the DNS record, and the port
+  # is the container's (4566, which the chart hardcodes), never FLOCI_PORT: that one is the
+  # Service's, so with FLOCI_PORT=80 this would connect to nothing.
   local -a aws=(env "AWS_ACCESS_KEY_ID=$FLOCI_DEFAULT_ACCOUNT_ID" AWS_SECRET_ACCESS_KEY=test
-    "AWS_DEFAULT_REGION=$FLOCI_DEFAULT_REGION" "AWS_ENDPOINT_URL=http://127.0.0.1:$FLOCI_PORT")
+    "AWS_DEFAULT_REGION=$FLOCI_DEFAULT_REGION" "AWS_ENDPOINT_URL=http://127.0.0.1:$FLOCI_CONTAINER_PORT")
   floci_aws() { kubectl -n "$FLOCI_NAMESPACE" exec "$pod" -- "${aws[@]}" aws "$@"; }
 
   if floci_aws s3api head-bucket --bucket "$FLOCI_TF_STATE_BUCKET" >/dev/null 2>&1; then
@@ -1340,6 +1356,19 @@ p45_floci() {
     return 0
   fi
   [ "$DRY" != 1 ] && { need git; need helm; need kubectl; }
+  # Helm would accept a non-numeric port and the API server would reject the Service later,
+  # after the release exists, so check it here.
+  case "$FLOCI_PORT" in
+    ''|*[!0-9]*) die "FLOCI_PORT=$FLOCI_PORT is not a port number" ;;
+  esac
+  # A privileged port is only reachable as "no port typed by the client" through a
+  # LoadBalancer: NodePort hands the client a node port chosen from 30000-32767 and
+  # ClusterIP answers outside the cluster not at all, so the port-less URL in FLOCI_URL
+  # would be a URL nothing listens on. Warn rather than die: the in-cluster port is still
+  # a real port, and this is a working configuration with a different address.
+  if [ "$FLOCI_PORT" -lt 1024 ] && [ "$FLOCI_SERVICE_TYPE" != LoadBalancer ]; then
+    warn "FLOCI_PORT=$FLOCI_PORT with FLOCI_SERVICE_TYPE=$FLOCI_SERVICE_TYPE: nothing answers on $FLOCI_URL. A URL without a port needs FLOCI_SERVICE_TYPE=LoadBalancer; on NodePort the client types a node port from 30000-32767, and ClusterIP answers in the cluster only."
+  fi
   # Something has to announce the address or the Service stays Pending forever and the
   # only hint is helm's "wa waited for load balancer". That is Cilium's L2 pool from
   # phase 15; without Cilium, k3s ServiceLB answers on the node IP instead.

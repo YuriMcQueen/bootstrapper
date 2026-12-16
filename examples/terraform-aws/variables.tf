@@ -3,7 +3,7 @@ variable "floci_endpoint" {
     Floci's AWS endpoint: FLOCI_URL, i.e. http://floci.<your zone> in config.env.
     Phase 45 writes a terraform.tfvars next to this file that sets it, so `terraform plan`
     needs no arguments and no exports. The default is the port-forward address:
-      kubectl -n floci port-forward svc/floci 4566:4566
+      kubectl -n floci port-forward deploy/floci 4566:4566
 
     Why an export is not enough: the provider's `endpoints` block in versions.tf is explicit
     configuration, and explicit configuration outranks AWS_ENDPOINT_URL and friends. Setting

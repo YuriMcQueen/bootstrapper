@@ -211,9 +211,11 @@ What the phase wires up, and why:
 - **Reachability**: a `LoadBalancer` Service, so Cilium allocates an address from the L2
   pool of phase 15 and ExternalDNS points `floci.<LOCAL_DOMAIN>` at it. The name is what
   clients use, so the address can change without touching your Terraform configuration.
-  Without an L2 pool the phase stops with the two alternatives (`FLOCI_LB_IP=$NODE_IP` for
-  k3s ServiceLB, or `FLOCI_SERVICE_TYPE=NodePort`) rather than waiting for an address that
-  never arrives.
+  `FLOCI_PORT=80` drops the port from that URL entirely (`http://floci.<LOCAL_DOMAIN>`),
+  because a LoadBalancer answers on the client's port 80 and maps it to the container's 4566;
+  NodePort cannot, since there the client always types a node port. Without an L2 pool the
+  phase stops with the two alternatives (`FLOCI_LB_IP=$NODE_IP` for k3s ServiceLB, or
+  `FLOCI_SERVICE_TYPE=NodePort`) rather than waiting for an address that never arrives.
 - **`floci.baseUrl` = that same URL**: Floci writes its base URL into its own responses
   (SQS `QueueUrl`, presigned S3 URLs), and the chart default is the in-cluster Service
   address, which a client on your workstation cannot reach.

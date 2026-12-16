@@ -8,7 +8,7 @@
 #   terraform plan
 #
 # Override it for one run with -var floci_endpoint=http://localhost:4566 (plus
-# `kubectl -n floci port-forward svc/floci 4566:4566`). Exporting AWS_ENDPOINT_URL does not
+# `kubectl -n floci port-forward deploy/floci 4566:4566`). Exporting AWS_ENDPOINT_URL does not
 # override anything here: see the note in variables.tf.
 
 terraform {

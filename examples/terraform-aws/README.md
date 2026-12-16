@@ -28,11 +28,11 @@ the variable instead:
 terraform plan -var floci_endpoint=http://localhost:4566   # with kubectl port-forward
 ```
 
-Read one back without Terraform, and prove the emulator is the one answering (the URL is
-`FLOCI_URL` from `config.env`, printed by phase 45):
+Read one back without Terraform, and prove the emulator is the one answering (`FLOCI_URL`
+from `config.env`, printed by phase 45; it carries no port when `FLOCI_PORT=80`):
 
 ```bash
-export FLOCI_URL=http://floci.<your private zone>:4566
+export FLOCI_URL=http://floci.<your private zone>      # ...:4566 with the default port
 aws --endpoint-url "$FLOCI_URL" s3api head-bucket --bucket bootstrapper-demo-app
 aws --endpoint-url "$FLOCI_URL" sqs get-queue-url --queue-name bootstrapper-demo-jobs
 aws --endpoint-url "$FLOCI_URL" dynamodb scan --table-name bootstrapper-demo-items
@@ -53,7 +53,8 @@ terraform destroy
 forward the port and use the default endpoint:
 
 ```bash
-kubectl -n floci port-forward svc/floci 4566:4566
+kubectl -n floci port-forward deploy/floci 4566:4566    # the container's port, whatever
+                                                        # FLOCI_PORT is set to
 terraform init -reconfigure -backend-config=endpoint=http://localhost:4566 \
                -backend-config=dynamodb_endpoint=http://localhost:4566
 terraform plan -var floci_endpoint=http://localhost:4566
@@ -138,3 +139,4 @@ kubectl -n floci exec deploy/floci -- env \
 | `ResourceNotFoundException` on `terraform init` | The state bucket or lock table does not exist: see “State in Floci too”. |
 | Everything plans to be recreated | The account id changed (`access_key`, or `FLOCI_DEFAULT_ACCOUNT_ID`), or the pod lost its data (`FLOCI_PERSISTENCE`). |
 | `terraform apply` works, an SDK client gets a queue URL it cannot reach | `floci.baseUrl` is the in-cluster Service address: set `FLOCI_URL` and rerun phase 45. |
+| After changing `FLOCI_PORT`/`FLOCI_URL`, `plan` reports the SQS queue as gone and wants to recreate it | Floci puts its base URL inside the ids it hands back (`aws_sqs_queue`'s id is the `QueueUrl`), so the ids in the state no longer exist under the new URL. Rerun phase 45, `terraform init -reconfigure` (the backend's endpoint moved with it) and let `apply` recreate them: the same objects, spelled differently. |

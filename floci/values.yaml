@@ -65,7 +65,11 @@ rbac:
 
 service:
   # LoadBalancer when the Cilium L2 pool from phase 15 exists; ClusterIP otherwise, and
-  # then `kubectl -n ${FLOCI_NAMESPACE} port-forward svc/floci ${FLOCI_PORT}:${FLOCI_PORT}`.
+  # then `kubectl -n ${FLOCI_NAMESPACE} port-forward svc/floci ${FLOCI_CONTAINER_PORT}:${FLOCI_PORT}`.
+  # The local port stays 4566 whatever FLOCI_PORT is: that is what the AWS provider
+  # configuration defaults to, and binding a local port 80 needs root.
+  # The container always listens on 4566 (the chart hardcodes the targetPort), `port` is the
+  # Service's - which is how FLOCI_PORT=80 buys a URL with no port in it.
   type: ${FLOCI_SERVICE_TYPE}
   port: ${FLOCI_PORT}
   # Written by ensure_floci() in bootstrap.sh: the hostname ExternalDNS publishes, plus
