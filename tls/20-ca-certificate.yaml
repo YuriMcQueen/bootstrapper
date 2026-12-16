@@ -1,0 +1,39 @@
+# The trust anchor: the certificate every client (browser, curl, Terraform, the aws CLI) has to
+# know. `isCA: true` plus the selfsigned Issuer means it signs itself, so this *is* the CA - the
+# alternative is not "no CA" but a CA somebody else created.
+#
+# Nothing about it is public: the private key stays in the Secret below, in the cluster. What
+# leaves the cluster is the public half, which phase 25 writes to EDGE_TLS_CA_FILE for the
+# machines that need to trust it.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: ${EDGE_TLS_CA_SECRET}
+  namespace: ${CERT_MANAGER_NAMESPACE}
+  labels:
+    app.kubernetes.io/part-of: edge-tls
+spec:
+  secretName: ${EDGE_TLS_CA_SECRET}
+  commonName: ${EDGE_TLS_CA_COMMON_NAME}
+  isCA: true
+  usages:
+    - cert sign
+    - crl sign
+  # A CA outlives the leaves under it on purpose: re-importing a root into every machine is the
+  # expensive action, so the root is long-lived and the keys that actually face clients (the
+  # ones 30-cluster-issuer.yaml signs) stay short-lived.
+  duration: ${EDGE_TLS_CA_DURATION}
+  renewBefore: 2160h
+  privateKey:
+    # RSA 2048 rather than ECDSA: the chain has to verify in everything from a browser to a
+    # Java-based client to `update-ca-certificates`, and the boring algorithm is the one that
+    # never becomes the surprising cause.
+    algorithm: RSA
+    size: 2048
+    # Keep the key across renewals. A rotated CA key would mean a different trust anchor and a
+    # re-import on every machine, which is exactly what the 10-year duration avoids.
+    rotationPolicy: Never
+  issuerRef:
+    name: selfsigned
+    kind: Issuer
+    group: cert-manager.io

@@ -1,0 +1,34 @@
+# One certificate for every host in the local zone: `*.mycoolco.definitelyprod`, signed by the CA
+# from 20-ca-certificate.yaml and kept renewed by cert-manager.
+#
+# Nothing consumes it yet. The Floci console has its own exact-name certificate (a listener pinned
+# to one hostname should not present a wildcard), and GitLab's Gateway has no 443 listener at all.
+# This exists so the next step is three lines instead of twenty: to serve https for a host in the
+# zone, add an HTTPS listener whose certificateRefs name the secret below, and a route/backend for
+# that host - the certificate, its chain and its renewal already exist.
+#
+# A wildcard is the widest thing this CA signs, on purpose. It covers gitlab.<zone> and
+# registry.<zone> and anything else one label below the zone; it does not cover the zone apex, and
+# it does not cover a two-label name like console.floci.<zone> (which is why the console is
+# floci-ui.<zone> rather than a sub-label of floci).
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: edge-wildcard
+  namespace: ${CERT_MANAGER_NAMESPACE}
+  labels:
+    app.kubernetes.io/part-of: edge-tls
+spec:
+  secretName: edge-wildcard-tls
+  commonName: "*.${LOCAL_DOMAIN}"
+  dnsNames:
+    - "*.${LOCAL_DOMAIN}"
+  duration: ${EDGE_TLS_CERT_DURATION}
+  renewBefore: ${EDGE_TLS_CERT_RENEW_BEFORE}
+  privateKey:
+    algorithm: RSA
+    size: 2048
+  issuerRef:
+    name: ${EDGE_TLS_ISSUER}
+    kind: ClusterIssuer
+    group: cert-manager.io

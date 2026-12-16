@@ -157,4 +157,15 @@ if [ "${FLOCI_ENABLED:-false}" = true ]; then
   # Terraform needs no export (phase 45 rendered this URL into examples/terraform-aws/);
   # use it for the aws CLI and other SDK clients: AWS_ENDPOINT_URL=<it>
   log "  Floci:   ${FLOCI_URL:-http://floci.${LOCAL_DOMAIN}:4566}  (examples/terraform-aws/)"
+  if [ "${FLOCI_CONSOLE_ENABLED:-false}" = true ]; then
+    # Not FLOCI_URL/_floci/ui: that path asks Floci to start the console with Docker.
+    log "  Console: ${FLOCI_CONSOLE_SCHEME:-http}://${FLOCI_CONSOLE_HOST:-floci-ui.${LOCAL_DOMAIN}}"
+  fi
+fi
+if [ "${EDGE_TLS_ENABLED:-false}" = true ]; then
+  log "  TLS:     https for the zone via ClusterIssuer ${EDGE_TLS_ISSUER:-internal}"
+  # A CA only silences warnings on the machines that imported it, and phase 25 could only do this
+  # one if it ran as root.
+  log "         CA: ${EDGE_TLS_CA_FILE:-.bootstrap-cache/edge-ca.pem} (import it on every machine"
+  log "         that browses these URLs: sudo env CA_OWNER=\$(id -un) CA_FILE=<file> bash scripts/trust-edge-ca.sh)"
 fi

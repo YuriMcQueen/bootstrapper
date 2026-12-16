@@ -1,0 +1,15 @@
+# The Issuer that signs the CA certificate in 20-ca-certificate.yaml.
+#
+# Namespaced on purpose: a *self-signed* ClusterIssuer has to declare which namespaces may use
+# it (cert-manager 1.13+), while an Issuer used for exactly one Certificate needs no such
+# exception. It exists only to bootstrap the CA and signs nothing else - every real certificate
+# goes through the CA-based ClusterIssuer in 30-cluster-issuer.yaml.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: selfsigned
+  namespace: ${CERT_MANAGER_NAMESPACE}
+  labels:
+    app.kubernetes.io/part-of: edge-tls
+spec:
+  selfSigned: {}

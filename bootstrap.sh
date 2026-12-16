@@ -59,7 +59,7 @@ write_if_not_dry() {
   cat > "$file"
 }
 
-PHASES=("10:k3s-prep" "15:cilium" "20:local-dns" "30:external-deps" "40:gitlab" "45:floci" "50:project" "60:secrets" "70:flux" "80:push-infra" "90:verify")
+PHASES=("10:k3s-prep" "15:cilium" "20:local-dns" "25:edge-tls" "30:external-deps" "40:gitlab" "45:floci" "50:project" "60:secrets" "70:flux" "80:push-infra" "90:verify")
 if [ "$LIST" = 1 ]; then printf '%s\n' "${PHASES[@]}"; exit 0; fi
 
 [ -f "$CONFIG_FILE" ] || die "missing $CONFIG_FILE  (cp config.example.env config.env)"
@@ -241,6 +241,30 @@ FLOCI_TF_LOCK_TABLE="${FLOCI_TF_LOCK_TABLE:-tflock}"
 # AWS_ENDPOINT_URL, so an export alone is not enough. Repo-relative or absolute.
 FLOCI_BACKEND_TF_FILE="${FLOCI_BACKEND_TF_FILE:-examples/terraform-aws/backend_s3.tf}"
 FLOCI_TFVARS_FILE="${FLOCI_TFVARS_FILE:-examples/terraform-aws/terraform.tfvars}"
+# --- Floci web console (also phase 45) --------------------------------------------------
+# Upstream starts the console as a Docker sidecar on the first /_floci/ui request, which a pod
+# cannot do (no Docker daemon in the cluster - that is the chart's own selling point), so the
+# request ends in DockerUnavailableException. The console itself is an ordinary HTTP app: the
+# Console Contract (docs/ui/console-contract.md) asks for a listening $PORT, GET /api/health
+# and AWS_ENDPOINT_URL. Phase 45 therefore runs the same image as a second pod, which needs
+# neither Docker nor the host's socket.
+FLOCI_CONSOLE_ENABLED="${FLOCI_CONSOLE_ENABLED:-false}"
+FLOCI_CONSOLE_NAME="${FLOCI_CONSOLE_NAME:-floci-ui}"
+# Versioned tag, not :latest: the console is pinned to a Console Contract version and an
+# unpreviewed :latest bump is how a dev box's UI stops rendering.
+FLOCI_CONSOLE_IMAGE="${FLOCI_CONSOLE_IMAGE:-floci/floci-ui:0.11.0}"
+# Port the console listens on (the image's own PORT default).
+FLOCI_CONSOLE_PORT="${FLOCI_CONSOLE_PORT:-4500}"
+# Exactly one label under LOCAL_DOMAIN: the wildcard certificate from phase 25 covers
+# floci-ui.<zone>, while a second sub-label (console.floci.<zone>) would need its own SAN.
+FLOCI_CONSOLE_HOST="${FLOCI_CONSOLE_HOST:-floci-ui.${LOCAL_DOMAIN}}"
+# Only for the no-TLS fallback (EDGE_TLS_ENABLED=false), where the console is its own
+# LoadBalancer instead of a route behind the TLS Gateway. Empty = Cilium picks the address.
+FLOCI_CONSOLE_LB_IP="${FLOCI_CONSOLE_LB_IP:-}"
+# Derived by ensure_floci_console(): https only when the console really is behind the TLS
+# Gateway. Settable so phase 90 and the printed hint agree when you front it yourself.
+FLOCI_CONSOLE_SCHEME="${FLOCI_CONSOLE_SCHEME:-http}"
+FLOCI_CONSOLE_URL="${FLOCI_CONSOLE_URL:-$FLOCI_CONSOLE_SCHEME://$FLOCI_CONSOLE_HOST}"
 
 # Cluster access: the cluster/user/context names scripts/install-kubeconfig.sh
 # merges this k3s into under the operator's kubeconfig. Deliberately not k3s's own
@@ -302,6 +326,55 @@ else
   GITLAB_LB_IP="$NODE_IP"
 fi
 export CILIUM_L2_ENABLED LB_POOL_NAME LB_POOL_START LB_POOL_STOP LB_ANNOUNCE_INTERFACE GATEWAY_LB_IP
+
+# --- Edge TLS (phase 25): an internal CA, so a browser stops warning --------------------
+# Everything here is plain HTTP: GitLab's Gateway only has a port-80 listener, so
+# https://gitlab.<zone> does not exist and the login page is served unencrypted. For curl and
+# Terraform that is fine; in a browser it is a wall of warnings, and a browser is where the
+# Floci console and GitLab actually get used.
+#
+# A publicly trusted certificate is not on the table: these hosts are names inside
+# LOCAL_DOMAIN (`.internal`-style, unresolvable from the public internet), so no public CA can
+# DNS-01 or HTTP-01 them. The only certificate a browser accepts without a warning is one that
+# chains to a CA the browser already trusts, i.e. a private CA you created and imported. Phase
+# 25 makes that CA with cert-manager (a self-signed root in a Secret, with cert-manager
+# rotating the short-lived leaves under it) instead of openssl files that quietly expire.
+EDGE_TLS_ENABLED="${EDGE_TLS_ENABLED:-false}"
+CERT_MANAGER_NAMESPACE="${CERT_MANAGER_NAMESPACE:-cert-manager}"
+# The id `helm repo add` registers under, and therefore the prefix of the chart reference
+# below. The two are one setting on purpose: a repo added as `cert-manager` and a chart named
+# `jetstack/cert-manager` is a phase that only works on a machine that happens to have added
+# the jetstack repo by hand for something else.
+CERT_MANAGER_REPO_NAME="${CERT_MANAGER_REPO_NAME:-jetstack}"
+CERT_MANAGER_REPO_URL="${CERT_MANAGER_REPO_URL:-https://charts.jetstack.io}"
+CERT_MANAGER_CHART="${CERT_MANAGER_CHART:-$CERT_MANAGER_REPO_NAME/cert-manager}"
+# Pinned like the other charts in this repo. Any 1.x works (the `ca` issuer this uses has been
+# stable since 1.0); bump it with `helm search repo cert-manager`.
+CERT_MANAGER_CHART_VERSION="${CERT_MANAGER_CHART_VERSION:-v1.21.3}"
+# The name every Certificate references as issuerRef.
+EDGE_TLS_ISSUER="${EDGE_TLS_ISSUER:-internal}"
+EDGE_TLS_CA_SECRET="${EDGE_TLS_CA_SECRET:-internal-ca}"
+# Shows up as the certificate's subject, i.e. in the browser's viewer and in
+# `update-ca-certificates` output, so make it recognisable as yours.
+EDGE_TLS_CA_COMMON_NAME="${EDGE_TLS_CA_COMMON_NAME:-Bootstrapper Local CA}"
+# A CA for 10 years, leaves for 90 days renewed at 30: re-importing the CA into every machine
+# is the expensive action, so the root outlives the cluster it was created in, while the
+# private keys that actually face clients stay short-lived.
+EDGE_TLS_CA_DURATION="${EDGE_TLS_CA_DURATION:-87600h}"
+EDGE_TLS_CERT_DURATION="${EDGE_TLS_CERT_DURATION:-2160h}"
+EDGE_TLS_CERT_RENEW_BEFORE="${EDGE_TLS_CERT_RENEW_BEFORE:-720h}"
+# The CA certificate (public half) also lands here, repo-relative or absolute, to be copied to
+# the other machines that browse these URLs. The private key never leaves the Secret.
+EDGE_TLS_CA_FILE="${EDGE_TLS_CA_FILE:-.bootstrap-cache/edge-ca.pem}"
+# Import the CA into this host's trust store. The phase runs as root, so it can; doing it
+# automatically is the difference between "https works" and "https works after six man pages".
+EDGE_TLS_TRUST_HOST="${EDGE_TLS_TRUST_HOST:-true}"
+# Gateway API class for the TLS entrypoint. Defaults to the one GitLab's Gateway already uses,
+# so Cilium announces this Gateway's address from the same L2 pool.
+EDGE_TLS_GATEWAY_CLASS="${EDGE_TLS_GATEWAY_CLASS:-$GATEWAY_CLASS_NAME}"
+export EDGE_TLS_ENABLED CERT_MANAGER_NAMESPACE CERT_MANAGER_REPO_URL CERT_MANAGER_CHART \
+  CERT_MANAGER_CHART_VERSION EDGE_TLS_ISSUER EDGE_TLS_CA_SECRET EDGE_TLS_CA_COMMON_NAME \
+  EDGE_TLS_CA_DURATION EDGE_TLS_CERT_DURATION EDGE_TLS_CERT_RENEW_BEFORE EDGE_TLS_GATEWAY_CLASS
 
 OUTPUT_DIR="$REPO_DIR/.bootstrap-output"
 VALUES_DIR="$REPO_DIR/.bootstrap-values"
@@ -418,6 +491,18 @@ FLOCI_VARS="FLOCI_IMAGE FLOCI_IMAGE_VERSION FLOCI_IMAGE_VARIANT FLOCI_URL FLOCI_
 # storage request render empty and the StatefulSet is rejected by the API.
 # shellcheck disable=SC2086
 export $DNS_VARS $VALUES_VARS $FLOCI_VARS
+
+# tls/*.yaml (phase 25): the CA bootstrap. The manifests are static apart from the namespace, the
+# CA's subject, its validity and the zone the wildcard is cut for.
+EDGE_TLS_VARS="CERT_MANAGER_NAMESPACE EDGE_TLS_CA_SECRET EDGE_TLS_CA_COMMON_NAME EDGE_TLS_ISSUER EDGE_TLS_CA_DURATION EDGE_TLS_CERT_DURATION EDGE_TLS_CERT_RENEW_BEFORE LOCAL_DOMAIN"
+
+# floci/console.yaml + floci/console-tls.yaml (phase 45). The two SERVICE_* names are not config
+# keys: ensure_floci_console() derives them from EDGE_TLS_ENABLED (a TLS-routed console is a
+# ClusterIP with no DNS annotation of its own, the Gateway's HTTPRoute is what ExternalDNS
+# reads) and exports them here, exactly like FLOCI_SERVICE_ANNOTATIONS.
+FLOCI_CONSOLE_VARS="FLOCI_NAMESPACE FLOCI_CONSOLE_NAME FLOCI_CONSOLE_IMAGE FLOCI_CONSOLE_PORT FLOCI_CONSOLE_HOST FLOCI_CONSOLE_SERVICE_TYPE FLOCI_CONSOLE_SERVICE_ANNOTATIONS FLOCI_PORT FLOCI_DEFAULT_REGION EDGE_TLS_ISSUER EDGE_TLS_GATEWAY_CLASS EDGE_TLS_CERT_DURATION EDGE_TLS_CERT_RENEW_BEFORE"
+# shellcheck disable=SC2086
+export $EDGE_TLS_VARS $FLOCI_CONSOLE_VARS
 
 render_template() {
   local src="$1" dst="$2" vars="$3"
@@ -1118,6 +1203,132 @@ p20_local_dns() {
   apply_root_dns || true
 }
 
+# --- Phase 25: cert-manager + the internal CA every browser has to trust ----------------
+# Two halves: the controller (a Helm release, because CRDs, webhooks, RBAC and renewal
+# controllers are not something to hand-write) and three manifests that turn it into *this*
+# cluster's CA. Re-running the phase is safe: helm upgrade --install, kubectl apply, and the CA
+# Secret is left alone once it exists (cert-manager only renews the leaf it signs, and the key
+# rotation policy keeps the CA key stable, so the trust anchor never changes underneath
+# machines that already imported it).
+ensure_edge_tls() {
+  [ "$DRY" != 1 ] && { need helm; need kubectl; }
+
+  run_cmd "helm repo add '$CERT_MANAGER_REPO_NAME' '$CERT_MANAGER_REPO_URL'"
+  run_cmd "helm repo update"
+  # Since 1.21 the CRDs are ordinary templates in this chart, rendered only when crds.enabled
+  # asks for them (helm applies CRDs before the rest of a release, so nothing has to be
+  # installed twice). crds.keep adds helm.sh/resource-policy: keep, which is what stops a
+  # stray `helm uninstall` from deleting the CRDs and garbage-collecting every Certificate in
+  # the cluster; this script's uninstall path removes them deliberately instead. --wait covers
+  # the webhook being Ready: without it, the Certificate applies below are rejected as
+  # unknown kinds. `installCRDs=true` is the deprecated spelling of the same two settings.
+  run_cmd "helm upgrade --install cert-manager '$CERT_MANAGER_CHART' --namespace '$CERT_MANAGER_NAMESPACE' --create-namespace --set crds.enabled=true --set crds.keep=true --version '$CERT_MANAGER_CHART_VERSION' --wait --timeout 10m"
+
+  # Order matters: the selfsigned Issuer signs the CA certificate, and the CA-based
+  # ClusterIssuer reads the Secret that certificate produced.
+  if [ "$DRY" = 1 ]; then
+    printf '   [dry] apply tls/10-selfsigned-issuer.yaml tls/20-ca-certificate.yaml tls/30-cluster-issuer.yaml tls/40-wildcard-certificate.yaml\n'
+  else
+    local f
+    for f in 10-selfsigned-issuer.yaml 20-ca-certificate.yaml 30-cluster-issuer.yaml 40-wildcard-certificate.yaml; do
+      render_vars "$EDGE_TLS_VARS" < "$REPO_DIR/tls/$f" | kubectl apply -f -
+    done
+    kubectl -n "$CERT_MANAGER_NAMESPACE" wait --for=condition=Ready \
+      "certificate/$EDGE_TLS_CA_SECRET" --timeout=3m \
+      || die "the CA certificate $EDGE_TLS_CA_SECRET did not become Ready: kubectl -n $CERT_MANAGER_NAMESPACE describe certificate $EDGE_TLS_CA_SECRET; kubectl -n $CERT_MANAGER_NAMESPACE logs deploy/cert-manager-webhook"
+    # The wildcard is the one certificate a new https host in the zone can reference immediately,
+    # so it is worth failing loudly if it does not sign.
+    kubectl -n "$CERT_MANAGER_NAMESPACE" wait --for=condition=Ready \
+      certificate/edge-wildcard --timeout=3m \
+      || warn "the wildcard certificate did not become Ready: kubectl -n $CERT_MANAGER_NAMESPACE describe certificate edge-wildcard"
+  fi
+
+  edge_tls_export_ca
+}
+
+# Absolute path of the exported CA certificate: EDGE_TLS_CA_FILE may be repo-relative, and the
+# scripts that consume it (this phase, uninstall_host, a hand-run import on another machine) do
+# not share a working directory.
+edge_tls_ca_path() {
+  local p="$EDGE_TLS_CA_FILE"
+  case "$p" in /*) ;; *) p="$REPO_DIR/$p" ;; esac
+  printf '%s\n' "$p"
+}
+
+# Copy the CA's public half out of the Secret so it can be handed to clients, then trust it
+# here if asked. Everything a client needs is in that file; the private key stays in the Secret.
+edge_tls_export_ca() {
+  local dst
+  dst="$(edge_tls_ca_path)"
+  if [ "$DRY" = 1 ]; then
+    printf '   [dry] write the CA certificate to %s and import it into this host (EDGE_TLS_TRUST_HOST=%s)\n' \
+      "$dst" "$EDGE_TLS_TRUST_HOST"
+    return 0
+  fi
+  local tmp
+  tmp="$(mktemp)"
+  kubectl -n "$CERT_MANAGER_NAMESPACE" get secret "$EDGE_TLS_CA_SECRET" \
+    -o jsonpath='{.data.tls\.crt}' | base64 -d > "$tmp" \
+    || { rm -f "$tmp"; warn "no $EDGE_TLS_CA_SECRET secret in $CERT_MANAGER_NAMESPACE yet: kubectl -n $CERT_MANAGER_NAMESPACE describe certificate $EDGE_TLS_CA_SECRET"; return 0; }
+  # A PEM the trust store will accept has to be a real certificate, and an empty file would
+  # otherwise be installed as an anchor named after nothing.
+  grep -q 'BEGIN CERTIFICATE' "$tmp" \
+    || { rm -f "$tmp"; warn "the $EDGE_TLS_CA_SECRET secret holds no certificate: kubectl -n $CERT_MANAGER_NAMESPACE describe certificate $EDGE_TLS_CA_SECRET"; return 0; }
+  mkdir -p "$(dirname "$dst")"
+  mv "$tmp" "$dst"
+  chmod 644 "$dst"
+  # A root run that leaves the CA file, or the directory holding it, owned by root makes the
+  # next user-mode run of this phase fail to rewrite the file, so hand both to whoever ran
+  # sudo.
+  if [ "$(id -u)" = 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+    chown "$SUDO_USER" "$dst" "$(dirname "$dst")" 2>/dev/null || true
+  fi
+  log "CA certificate: $dst (clients that have to trust it need this file, not the cluster)"
+
+  [ "$EDGE_TLS_TRUST_HOST" = true ] || {
+    printf '   Not imported (EDGE_TLS_TRUST_HOST=false). On each machine that browses these URLs:\n'
+    printf '     sudo trust anchor --store %s   # or: cp to /usr/local/share/ca-certificates && sudo update-ca-certificates\n' "$dst"
+    return 0
+  }
+  local script="$REPO_DIR/scripts/trust-edge-ca.sh"
+  [ -f "$script" ] || { warn "missing $script, not importing the CA"; return 0; }
+  # Host configuration, so the same three-way split the DNS phase uses: already root, passwordless
+  # sudo, or tell the operator what to run. CA_OWNER is the user whose ~/.pki/nssdb browsers also
+  # read, which a root run knows from SUDO_USER.
+  local -a ca_env=(CA_FILE="$dst" CA_NICK="$EDGE_TLS_CA_COMMON_NAME")
+  if [ "$(id -u)" = 0 ]; then
+    env "${ca_env[@]}" CA_OWNER="${SUDO_USER:-root}" bash "$script" \
+      || warn "could not import $dst into the host trust store: sudo env CA_OWNER=$(id -un) CA_FILE='$dst' bash '$script'"
+  elif [ -n "$SUDO" ]; then
+    $SUDO env "${ca_env[@]}" CA_OWNER="${SUDO_USER:-$(id -un)}" bash "$script" \
+      || warn "could not import $dst into the host trust store: sudo env CA_OWNER=$(id -un) CA_FILE='$dst' bash '$script'"
+  else
+    warn "no root here, so the CA is only in $dst. Import it: sudo env CA_OWNER=$(id -un) CA_FILE='$dst' bash '$script'"
+  fi
+}
+
+p25_edge_tls() {
+  log "25 edge-tls: cert-manager + internal CA for https (opt-in)"
+  if [ "$EDGE_TLS_ENABLED" != true ]; then
+    [ "$DRY" = 1 ] && printf '   [dry] EDGE_TLS_ENABLED=%s -> skip cert-manager and the internal CA\n' "$EDGE_TLS_ENABLED"
+    return 0
+  fi
+  # A Certificate nobody can serve is not progress, and the class is the one thing that cannot
+  # be guessed: without Cilium's Gateway API (or the GitLab Envoy one) there is no listener.
+  if [ "$DRY" != 1 ]; then
+    kubectl get gatewayclass "$EDGE_TLS_GATEWAY_CLASS" >/dev/null 2>&1 \
+      || die "no GatewayClass $EDGE_TLS_GATEWAY_CLASS: phase 25 serves certificates through a Gateway API implementation. Set EDGE_TLS_GATEWAY_CLASS to an existing one (kubectl get gatewayclass) or EDGE_TLS_ENABLED=false."
+  fi
+  ensure_edge_tls
+  [ "$DRY" = 1 ] && return 0
+  log "Internal CA ready: ClusterIssuer $EDGE_TLS_ISSUER, CA in secret $CERT_MANAGER_NAMESPACE/$EDGE_TLS_CA_SECRET"
+  printf '   Ready to use for any host in the zone: secret %s/%s holds *.%s.\n' \
+    "$CERT_MANAGER_NAMESPACE" "edge-wildcard-tls" "$LOCAL_DOMAIN"
+  printf '   Nothing serves https on its own yet - a Gateway HTTPS listener referencing a\n'
+  printf '   certificate is what uses it (phase 45 does that for the Floci console).\n'
+  return 0
+}
+
 # The Floci Helm chart lives only in the project repository (no OCI chart, no chart
 # repo), so get that checkout the way phase 30 gets the GitLab chart's scripts. A
 # single-branch clone cannot check out a tag it did not fetch, so no --depth here.
@@ -1131,14 +1342,24 @@ ensure_floci_chart() {
     log "cloning $FLOCI_CHART_REPO_URL@$FLOCI_CHART_REF -> $FLOCI_CHART_CACHE"
     git clone --quiet --branch "$FLOCI_CHART_REF" "$FLOCI_CHART_REPO_URL" "$FLOCI_CHART_CACHE" \
       || die "could not clone $FLOCI_CHART_REPO_URL (network, or FLOCI_CHART_REF=$FLOCI_CHART_REF is not a release tag)"
+    # Hand the clone to whoever ran sudo, so the next user-mode run may write into it.
+    if [ "$(id -u)" = 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+      chown -R "$SUDO_USER" "$FLOCI_CHART_CACHE" 2>/dev/null || true
+    fi
   fi
+  # git refuses to touch a repository owned by another user ("dubious ownership"), and a cache
+  # left behind by an earlier `sudo` run is exactly that. Trust this one path for these commands
+  # instead of editing the operator's global git config; the chown above keeps new runs out of it.
+  #
   # FLOCI_CHART_REF may have moved since the clone was made, and a clone of another tag
   # has not fetched that tag, so fetch before insisting on it.
-  git -C "$FLOCI_CHART_CACHE" rev-parse --verify --quiet "refs/tags/$FLOCI_CHART_REF" >/dev/null \
-    || git -C "$FLOCI_CHART_CACHE" fetch --quiet --tags origin \
+  git -c "safe.directory=$FLOCI_CHART_CACHE" -C "$FLOCI_CHART_CACHE" \
+    rev-parse --verify --quiet "refs/tags/$FLOCI_CHART_REF" >/dev/null \
+    || git -c "safe.directory=$FLOCI_CHART_CACHE" -C "$FLOCI_CHART_CACHE" fetch --quiet --tags origin \
     || warn "could not fetch tags in $FLOCI_CHART_CACHE"
-  git -C "$FLOCI_CHART_CACHE" checkout --quiet --detach "refs/tags/$FLOCI_CHART_REF" \
-    || die "cannot check out $FLOCI_CHART_REF in $FLOCI_CHART_CACHE"
+  git -c "safe.directory=$FLOCI_CHART_CACHE" -C "$FLOCI_CHART_CACHE" \
+    checkout --quiet --detach "refs/tags/$FLOCI_CHART_REF" \
+    || die "cannot check out $FLOCI_CHART_REF in $FLOCI_CHART_CACHE (a cache created by sudo is not writable by this user: sudo chown -R $(id -un) '$FLOCI_CHART_CACHE')"
   [ -f "$FLOCI_CHART_CACHE/charts/floci/Chart.yaml" ] \
     || die "no charts/floci in $FLOCI_CHART_CACHE@$FLOCI_CHART_REF: is $FLOCI_CHART_REF a Floci release tag?"
 }
@@ -1220,6 +1441,7 @@ ensure_floci() {
     printf '   [dry] helm upgrade --install %s %s/charts/floci -n %s --create-namespace -f %s\n' \
       "$FLOCI_RELEASE" "$FLOCI_CHART_CACHE" "$FLOCI_NAMESPACE" "$FLOCI_VALUES_FILE"
     floci_seed_tf_backend
+    ensure_floci_console
     return 0
   fi
   need helm
@@ -1230,6 +1452,7 @@ ensure_floci() {
     || die "helm upgrade --install $FLOCI_RELEASE failed (--wait also waits for the LoadBalancer address): kubectl -n $FLOCI_NAMESPACE describe svc $FLOCI_RELEASE; kubectl -n $FLOCI_NAMESPACE describe pods -l app.kubernetes.io/name=floci; helm -n $FLOCI_NAMESPACE history $FLOCI_RELEASE"
   log "Floci deployed: image $FLOCI_IMAGE:$FLOCI_IMAGE_VERSION${FLOCI_IMAGE_VARIANT:+-$FLOCI_IMAGE_VARIANT}, $FLOCI_URL"
   floci_seed_tf_backend
+  ensure_floci_console
 }
 
 # `terraform init` with the S3+DynamoDB state backend fails until the state bucket and the
@@ -1281,6 +1504,85 @@ floci_seed_tf_backend() {
   fi
 }
 
+# The console as a pod (FLOCI_CONSOLE_*). Two manifests, because the address a browser types
+# decides how it is exposed: with phase 25 it is an https route behind a Gateway, without it a
+# LoadBalancer Service of its own.
+ensure_floci_console() {
+  [ "$FLOCI_CONSOLE_ENABLED" = true ] || return 0
+
+  # Decided before anything is rendered: EDGE_TLS_ENABLED=true without phase 25 having run means
+  # there is no Issuer to sign a Certificate, and shipping a manifest that cannot apply is worse
+  # than serving the console over plain http and saying so.
+  local tls=false
+  if [ "$EDGE_TLS_ENABLED" = true ]; then
+    if [ "$DRY" = 1 ] \
+       || { kubectl get crd certificates.cert-manager.io >/dev/null 2>&1 \
+            && kubectl get clusterissuer "$EDGE_TLS_ISSUER" >/dev/null 2>&1; }; then
+      tls=true
+    elif [ "$DRY" != 1 ]; then
+      warn "EDGE_TLS_ENABLED=true but cert-manager and ClusterIssuer $EDGE_TLS_ISSUER are not both there: the console stays plain HTTP on its own LoadBalancer. Run sudo ./bootstrap.sh --phase=25 for https."
+    fi
+  fi
+
+  # A TLS-routed console must be a ClusterIP *without* a hostname annotation: the Gateway's
+  # HTTPRoute is the source ExternalDNS reads (dns/externaldns-values.yaml has both
+  # gateway-httproute and service), and an annotation on a ClusterIP Service would publish its
+  # cluster-internal 10.43.x.x as the A record, which is the kind of breakage that looks like a
+  # dead console but is really a DNS record pointing at nothing routable.
+  FLOCI_CONSOLE_SERVICE_TYPE=LoadBalancer
+  FLOCI_CONSOLE_SERVICE_ANNOTATIONS="    external-dns.alpha.kubernetes.io/hostname: $FLOCI_CONSOLE_HOST"
+  if [ -n "$FLOCI_CONSOLE_LB_IP" ]; then
+    FLOCI_CONSOLE_SERVICE_ANNOTATIONS="$FLOCI_CONSOLE_SERVICE_ANNOTATIONS
+    io.cilium/lb-ipam-ips: $FLOCI_CONSOLE_LB_IP"
+  fi
+  if [ "$tls" = true ]; then
+    FLOCI_CONSOLE_SERVICE_TYPE=ClusterIP
+    FLOCI_CONSOLE_SERVICE_ANNOTATIONS=""
+  fi
+  export FLOCI_CONSOLE_SERVICE_TYPE FLOCI_CONSOLE_SERVICE_ANNOTATIONS
+
+  local manifest="$VALUES_DIR/floci-console.yaml" tls_manifest="$VALUES_DIR/floci-console-tls.yaml"
+  render_template "$REPO_DIR/floci/console.yaml" "$manifest" "$FLOCI_CONSOLE_VARS"
+  if [ "$tls" = true ]; then
+    render_template "$REPO_DIR/floci/console-tls.yaml" "$tls_manifest" "$FLOCI_CONSOLE_VARS"
+  fi
+
+  if [ "$DRY" = 1 ]; then
+    printf '   [dry] kubectl apply -f %s%s\n' "$manifest" \
+      "$([ "$tls" = true ] && printf ' %s (Certificate + Gateway + HTTPRoute)' "$tls_manifest")"
+    return 0
+  fi
+  need kubectl
+
+  kubectl apply -f "$manifest" \
+    || die "kubectl apply -f $manifest failed: kubectl -n $FLOCI_NAMESPACE describe quota; kubectl describe -n $FLOCI_NAMESPACE pod -l app.kubernetes.io/name=$FLOCI_CONSOLE_NAME"
+  wait_deployment "$FLOCI_NAMESPACE" "$FLOCI_CONSOLE_NAME" 5m
+  if [ "$tls" = true ]; then
+    kubectl apply -f "$tls_manifest" \
+      || die "kubectl apply -f $tls_manifest failed: kubectl -n $FLOCI_NAMESPACE describe gateway,httproute,certificate -l app.kubernetes.io/name=$FLOCI_CONSOLE_NAME"
+    # An unready Certificate is the failure worth naming here: the Gateway answers TLS with no
+    # certificate (or the old one) and the browser's message says nothing about cert-manager.
+    kubectl -n "$FLOCI_NAMESPACE" wait --for=condition=Ready "certificate/$FLOCI_CONSOLE_NAME" --timeout=3m \
+      || warn "certificate $FLOCI_CONSOLE_NAME did not become Ready: kubectl -n $FLOCI_NAMESPACE describe certificate $FLOCI_CONSOLE_NAME; kubectl -n $CERT_MANAGER_NAMESPACE logs deploy/cert-manager-webhook"
+  fi
+
+  [ "$tls" = true ] && FLOCI_CONSOLE_SCHEME=https
+  FLOCI_CONSOLE_URL="$FLOCI_CONSOLE_SCHEME://$FLOCI_CONSOLE_HOST"
+  local addr=""
+  if [ "$tls" = true ]; then
+    addr="$(kubectl -n "$FLOCI_NAMESPACE" get gateway "$FLOCI_CONSOLE_NAME" \
+      -o jsonpath='{.status.addresses[0].value}' 2>/dev/null)"
+  else
+    addr="$(kubectl -n "$FLOCI_NAMESPACE" get svc "$FLOCI_CONSOLE_NAME" \
+      -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null)"
+  fi
+  log "Floci console: $FLOCI_CONSOLE_URL${addr:+ ($addr)}"
+  # Upstream's own entry point cannot work in-cluster (it asks for a Docker daemon), so send
+  # people to the console directly instead of letting them find the exception in a browser.
+  printf '   Do not use %s/_floci/ui: that path asks Floci to start the console with Docker, which\n' "$FLOCI_URL"
+  printf '   it cannot from inside a pod. Open %s\n' "$FLOCI_CONSOLE_URL"
+}
+
 # helm 3 workaround for the vendored dev_dependencies.sh (see GITLAB_HELM_GIT_FIX).
 # Every check before the install is read-only, so a healthy or already-patched setup
 # never touches helm, and helm 4 (which knows --verify) is left alone entirely.
@@ -1309,6 +1611,11 @@ p30_external_deps() {
     log "  chart cache exists: $CHART_CACHE_DIR"
   else
     run_cmd "git clone --depth 1 --branch '$GITLAB_CHART_REF' --filter=blob:none '$GITLAB_CHART_REPO' '$CHART_CACHE_DIR'"
+    # Same reason as phase 45's chart cache: a cache a root run created has to stay writable
+    # for the user who ran sudo.
+    if [ "$DRY" != 1 ] && [ "$(id -u)" = 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+      chown -R "$SUDO_USER" "$CHART_CACHE_DIR" 2>/dev/null || true
+    fi
   fi
 
   if [ -f "$DEP_VALUES_FILE" ]; then
@@ -1399,6 +1706,12 @@ p45_floci() {
   printf '   (rendered: %s for var.floci_endpoint, %s for its state: bucket %s, table %s)\n' \
     "$FLOCI_TFVARS_FILE" "$FLOCI_BACKEND_TF_FILE" "$FLOCI_TF_STATE_BUCKET" "$FLOCI_TF_LOCK_TABLE"
   printf '   aws CLI / SDKs:     export AWS_ENDPOINT_URL=%s\n' "$FLOCI_URL"
+  # `&&` here would leave phase 45 with the console-disabled exit status, and `set -e` in the
+  # phase loop reads that as a failed phase.
+  if [ "$FLOCI_CONSOLE_ENABLED" = true ]; then
+    printf '   Web console:        %s\n' "$FLOCI_CONSOLE_URL"
+  fi
+  return 0
 }
 
 p50_project() {
@@ -1679,6 +1992,25 @@ p90_verify() {
     # LoadBalancer address answers. The chart's own liveness probe uses the same path.
     curl --noproxy '*' -fsS --max-time 10 -o /dev/null "${FLOCI_URL}/_floci/health" \
       || warn "Floci did not answer ${FLOCI_URL}/_floci/health: is the A record published? kubectl -n $FLOCI_NAMESPACE get events; kubectl -n $FLOCI_NAMESPACE logs -l app.kubernetes.io/name=floci"
+    if [ "$FLOCI_CONSOLE_ENABLED" = true ]; then
+      log "  Floci console: $FLOCI_CONSOLE_URL"
+      # /api/health is the Console Contract's endpoint, so this checks the console and, through
+      # it, that the console can still reach Floci. With phase 25 the certificate is verified
+      # against the host's trust store, which is exactly what a browser will do (and the reason
+      # `-k` is not used here).
+      curl --noproxy '*' -fsS --max-time 10 -o /dev/null "${FLOCI_CONSOLE_URL}/api/health" \
+        || warn "the console did not answer ${FLOCI_CONSOLE_URL}/api/health: kubectl -n $FLOCI_NAMESPACE logs deploy/$FLOCI_CONSOLE_NAME; kubectl -n $FLOCI_NAMESPACE get gateway,httproute,certificate $FLOCI_CONSOLE_NAME. If curl says unable to get local issuer certificate, the CA is not trusted here yet: sudo scripts/trust-edge-ca.sh"
+    fi
+  fi
+  if [ "$EDGE_TLS_ENABLED" = "true" ]; then
+    log "  Edge TLS: ClusterIssuer $EDGE_TLS_ISSUER, CA in $CERT_MANAGER_NAMESPACE/$EDGE_TLS_CA_SECRET"
+    kubectl -n "$CERT_MANAGER_NAMESPACE" get certificate "$EDGE_TLS_CA_SECRET" 2>/dev/null || true
+    # A CA the host does not trust is the difference between "https works" and "the browser says
+    # untrusted", so report the file clients need before anyone starts comparing browsers.
+    local ca
+    ca="$(edge_tls_ca_path)"
+    [ -r "$ca" ] \
+      || warn "no CA certificate at $ca: sudo ./bootstrap.sh --phase=25 exports it from the Secret, then sudo scripts/trust-edge-ca.sh CA_FILE=$ca imports it"
   fi
   log "  GitLab: $GITLAB_URL"
   log "  Registry: $REGISTRY_URL"
@@ -1713,9 +2045,17 @@ uninstall_cluster() {
   run_cmd "timeout 60 helm -n '$DNS_NAMESPACE' uninstall external-dns 2>/dev/null || true"
   run_cmd "timeout 60 kubectl delete namespace '$DNS_NAMESPACE' --ignore-not-found --wait=false || true"
   # Floci (phase 45): own release, own namespace, and its Lambda execution-environment
-  # pods and PVC go with the namespace.
+  # pods and PVC go with the namespace. The console pod, its Gateway and its Certificate are
+  # plain manifests in the same namespace, so they go with it too.
   run_cmd "timeout 60 helm -n '$FLOCI_NAMESPACE' uninstall '$FLOCI_RELEASE' 2>/dev/null || true"
   run_cmd "timeout 60 kubectl delete namespace '$FLOCI_NAMESPACE' --ignore-not-found --wait=false || true"
+  # cert-manager (phase 25): delete the CA first, while the Issuer that has to sign nothing more
+  # still exists, then the controller. Its CRDs are left in place (like the Gateway API ones),
+  # because removing a CRD garbage-collects every Certificate in the cluster, including ones
+  # this bootstrap never created.
+  run_cmd "timeout 30 kubectl -n '$CERT_MANAGER_NAMESPACE' delete certificate '$EDGE_TLS_CA_SECRET' certificate/edge-wildcard --ignore-not-found 2>/dev/null || true"
+  run_cmd "timeout 30 kubectl delete clusterissuer '$EDGE_TLS_ISSUER' --ignore-not-found 2>/dev/null || true"
+  run_cmd "timeout 120 helm -n '$CERT_MANAGER_NAMESPACE' uninstall cert-manager 2>/dev/null || true"
   # Namespaces left behind by the charts (removes remaining PVCs/secrets).
   run_cmd "timeout 60 kubectl delete namespace '$GITLAB_NAMESPACE' --ignore-not-found --wait=false || true"
   # Image pull secret lives in the shared default namespace: remove just the secret.
@@ -1766,6 +2106,9 @@ uninstall_host() {
   run_cmd "$SUDO rm -f '$dropin' /etc/*-bootstrap-root"
   run_cmd "$SUDO sed -i.bak '/${LOCAL_DOMAIN}/d' /etc/hosts"
   run_cmd "$SUDO systemctl restart systemd-resolved >/dev/null 2>&1 || true"
+  # The CA anchor phase 25 imported, if it imported one. Only the anchor file and its symlink
+  # are removed; the browser databases that read it keep their copy until re-imported.
+  run_cmd "$SUDO env CA_FILE='$(edge_tls_ca_path)' bash '$REPO_DIR/scripts/trust-edge-ca.sh' --remove 2>/dev/null || true"
 }
 
 # Bounded wait so the final summary reflects reality; namespaces stuck in
@@ -1811,6 +2154,7 @@ for phase in "${PHASES[@]}"; do
     10:*) p10_k3s_prep ;;
     15:*) p15_cilium ;;
     20:*) p20_local_dns ;;
+    25:*) p25_edge_tls ;;
     30:*) p30_external_deps ;;
     40:*) p40_gitlab ;;
     45:*) p45_floci ;;

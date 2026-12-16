@@ -1,0 +1,97 @@
+# The console behind a TLS entrypoint, applied by bootstrap.sh phase 45 when phase 25 (edge-tls)
+# has run, i.e. when cert-manager and the internal ClusterIssuer exist.
+#
+# Three objects, in the Floci namespace next to the console they serve, because that is the
+# namespace whose lifecycle they follow: `helm -n floci uninstall` plus deleting the namespace
+# takes the certificate, the listener and the route with the console, and leaves GitLab's Gateway
+# in gitlab untouched.
+#
+# Why a second Gateway instead of a 443 listener on gitlab-gw: the certificate for
+# *.mycoolco.definitelyprod would then have to live in the gitlab namespace, and adding a listener
+# to a release you did not create is the kind of edit GitLab's own helm upgrade is free to
+# overwrite (a Gateway belongs to the namespace that owns the hostname it serves).
+#
+# What the browser gets: Cilium announces this Gateway's address from the same L2 pool as
+# gitlab-gw, so it becomes one more address in 192.168.100.70-79 (a second one next to .71);
+# ExternalDNS reads the HTTPRoute (dns/externaldns-values.yaml enables the gateway-httproute
+# source) and publishes floci-ui.<zone> -> that address. The certificate chains to the CA phase 25
+# imported, which is what removes the warning.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: ${FLOCI_CONSOLE_NAME}
+  namespace: ${FLOCI_NAMESPACE}
+  labels:
+    app.kubernetes.io/name: ${FLOCI_CONSOLE_NAME}
+    app.kubernetes.io/part-of: floci
+spec:
+  # The name the Gateway's listener references below, and the Secret cert-manager keeps refreshed:
+  # renewing the certificate needs no change to any manifest.
+  secretName: ${FLOCI_CONSOLE_NAME}-tls
+  commonName: ${FLOCI_CONSOLE_HOST}
+  dnsNames:
+    # Exactly the name clients type. A wildcard would buy nothing here: the console answers on one
+    # host, and a broader SAN is a broader promise to keep valid.
+    - ${FLOCI_CONSOLE_HOST}
+  # Short-lived leaves under a long-lived CA: the CA is what a machine has to trust (and re-trust
+  # after a decade), the leaf is what rotates on its own.
+  duration: ${EDGE_TLS_CERT_DURATION}
+  renewBefore: ${EDGE_TLS_CERT_RENEW_BEFORE}
+  privateKey:
+    algorithm: RSA
+    size: 2048
+  issuerRef:
+    # The CA-based ClusterIssuer from phase 25, i.e. the chain that ends in the imported anchor.
+    name: ${EDGE_TLS_ISSUER}
+    kind: ClusterIssuer
+    group: cert-manager.io
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: ${FLOCI_CONSOLE_NAME}
+  namespace: ${FLOCI_NAMESPACE}
+  labels:
+    app.kubernetes.io/name: ${FLOCI_CONSOLE_NAME}
+    app.kubernetes.io/part-of: floci
+spec:
+  # The class GitLab's Gateway already uses (Cilium's embedded Envoy), so this listener is served
+  # by the same datapath and announced from the same L2 pool.
+  gatewayClassName: ${EDGE_TLS_GATEWAY_CLASS}
+  listeners:
+    - name: https
+      protocol: HTTPS
+      port: 443
+      # Pinned to the console's host: an HTTPS listener with no hostname has to present a default
+      # certificate, and a Gateway that answers TLS for names it has no certificate for is how a
+      # second warning screen comes back.
+      hostname: ${FLOCI_CONSOLE_HOST}
+      tls:
+        # The console speaks plain HTTP on the cluster network; TLS ends here. `passthrough` would
+        # need the console itself to hold the key, which cert-manager cannot hand it.
+        mode: Terminate
+        certificateRefs:
+          - name: ${FLOCI_CONSOLE_NAME}-tls
+            kind: Secret
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: ${FLOCI_CONSOLE_NAME}
+  namespace: ${FLOCI_NAMESPACE}
+  labels:
+    app.kubernetes.io/name: ${FLOCI_CONSOLE_NAME}
+    app.kubernetes.io/part-of: floci
+spec:
+  # Namespace-local parentRef: the Gateway above, in this namespace.
+  parentRefs:
+    - name: ${FLOCI_CONSOLE_NAME}
+  hostnames:
+    # This line is also what ExternalDNS turns into the A record, so it is the record's content.
+    - ${FLOCI_CONSOLE_HOST}
+  rules:
+    - backendRefs:
+        # The console Service from console.yaml: ClusterIP, deliberately without an
+        # external-dns.alpha.kubernetes.io/hostname annotation, since this route is its DNS source.
+        - name: ${FLOCI_CONSOLE_NAME}
+          port: ${FLOCI_CONSOLE_PORT}

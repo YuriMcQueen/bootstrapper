@@ -9,7 +9,10 @@ This repository provisions a disposable local interview/demo infrastructure:
 - GitLab project/group and CI push token
 - Flux controllers, SOPS age secret, Flux Git auth, registry pull secret
 - optional Floci (`FLOCI_ENABLED=true`): one endpoint that emulates the AWS API, so
-  Terraform/OpenTofu plans and applies against the cluster instead of a cloud account
+  Terraform/OpenTofu plans and applies against the cluster instead of a cloud account, plus its
+  web console (`FLOCI_CONSOLE_ENABLED=true`) as an ordinary pod
+- optional edge TLS (`EDGE_TLS_ENABLED=true`): cert-manager with a private CA that this host
+  imports, so `https://<host>.example.internal` needs no "Advanced -> Proceed anyway" click
 
 This repo is intentionally infra-only. It does not include or deploy a demo app.
 
@@ -24,9 +27,11 @@ This repo is intentionally infra-only. It does not include or deploy a demo app.
   cilium/                   # Cilium helm values template (CNI + Gateway API)
   dns/                      # local zone: etcd, CoreDNS, ExternalDNS values
   gitlab/                   # GitLab Helm values template
-  floci/                    # Floci helm values template (AWS endpoint, phase 45)
+  floci/                    # Floci helm values + console manifests (AWS endpoint, phase 45)
+  tls/                      # cert-manager Issuer/CA/ClusterIssuer for the zone (phase 25)
   examples/terraform-aws/   # AWS provider configured for Floci, state in Floci too
-  scripts/                  # k3s/Cilium install, host IP, host resolver, CoreDNS forward, Gateway CRDs
+  scripts/                  # k3s/Cilium install, host IP, host resolver, CoreDNS forward, Gateway CRDs,
+                            # trust-edge-ca.sh (import the phase 25 CA into this host's trust store)
                             # check/pin/fix-node-ip.sh + list-node-candidate-profiles.sh: node identity
 ```
 
@@ -172,14 +177,15 @@ chart pins `escapedSlashesAction: KeepUnchanged` anyway.
 | 10 | `k3s-prep` | Detects k3s and installs it when missing (`K3S_INSTALL`), applies Gateway API CRDs, checks kubectl/helm, warns on Traefik, writes `.bootstrap-output/root-commands.sh` |
 | 15 | `cilium` | With `K3S_CNI=cilium`: installs Cilium (CNI + Gateway API + Hubble) via `scripts/ensure-cilium.sh`, applies the TCPRoute CRD, waits for the `cilium` GatewayClass and Ready nodes. No-op for flannel |
 | 20 | `local-dns` | Installs etcd + CoreDNS + ExternalDNS in `local-dns`, points k3s CoreDNS and the host resolver at that zone |
+| 25 | `edge-tls` | Optional (`EDGE_TLS_ENABLED=true`): installs cert-manager, bootstraps a private CA and a `ClusterIssuer` for the zone, and imports the CA into this host's trust store |
 | 30 | `external-deps` | Clones the pinned GitLab chart cache and prepares GitLab external dependency values |
 | 40 | `gitlab` | Installs/upgrades GitLab using the GitLab chart and local values |
-| 45 | `floci` | Optional (`FLOCI_ENABLED=true`): installs the Floci AWS endpoint from its pinned chart checkout, waits for it and creates the Terraform state bucket and lock table |
+| 45 | `floci` | Optional (`FLOCI_ENABLED=true`): installs the Floci AWS endpoint from its pinned chart checkout, waits for it and creates the Terraform state bucket and lock table. With `FLOCI_CONSOLE_ENABLED=true` it also runs the web console as its own pod (over https, when phase 25 provided an issuer) |
 | 50 | `project` | Ensures the GitLab project/group exists and creates `GIT_PUSH_TOKEN` |
 | 60 | `secrets` | Ensures age key, `sops-age`, Flux Git auth, and the registry pull secret in both the app namespace and the runner's job namespace |
 | 70 | `flux` | Installs Flux `source-controller` and `kustomize-controller` |
 | 80 | `push-infra` | Optional only. Pushes this infra repo when `PUSH_INFRA_REPO=true` |
-| 90 | `verify` | Checks DNS, GitLab readiness, runner, Flux controllers, pull secret, and the Floci health endpoint when enabled |
+| 90 | `verify` | Checks DNS, GitLab readiness, runner, Flux controllers, pull secret, the Floci health endpoint and its console when enabled, and the phase 25 CA when enabled |
 
 ## Floci: a local AWS for Terraform (optional, phase 45)
 
@@ -220,7 +226,9 @@ What the phase wires up, and why:
   (SQS `QueueUrl`, presigned S3 URLs), and the chart default is the in-cluster Service
   address, which a client on your workstation cannot reach.
 - **Durability**: `/app/data` on a PVC with `FLOCI_STORAGE_MODE=hybrid`, so a stack applied
-  an hour ago is still there after a reboot, and `terraform plan` stays empty.
+  an hour ago is still there after a reboot, and `terraform plan` stays empty. That snapshot is
+  written on the way out, which a reboot and a phase rerun both do; a pod killed without shutting
+  down comes back from the previous snapshot instead.
 - **Lambda** runs execution environments as pods (`rbac` is namespaced, least privilege),
   because there is no Docker daemon in this cluster.
 - **Terraform's own state**: `terraform init` does not create its S3 bucket or its DynamoDB
@@ -232,6 +240,29 @@ What the phase wires up, and why:
 - The chart ships a smoke test: `helm -n floci test floci` creates a bucket, round-trips an
   object and asserts the `QueueUrl` matches the base URL above.
 
+### The web console (`FLOCI_CONSOLE_ENABLED=true`)
+
+Floci's console is the one part of the project that assumes Docker: upstream starts it on the
+first `/_floci/ui` request by pulling `floci/floci-ui` and running `docker run -p 4500:4500`, so
+in a cluster with no Docker daemon - which is what the chart's Kubernetes executor is *for* -
+that request ends in `DockerUnavailableException`. The console itself has no Docker dependency:
+its Console Contract asks a console to listen on `$PORT`, answer `GET /api/health` and read
+`AWS_ENDPOINT_URL`. Phase 45 therefore runs the same image as a second pod in the same namespace
+(`floci/console.yaml`), pointed at `http://floci.floci.svc.cluster.local:<FLOCI_PORT>`, with no
+host socket and no privileged container.
+
+Open `FLOCI_CONSOLE_URL` (`http://floci-ui.<LOCAL_DOMAIN>`, or `https://` with phase 25) rather
+than `FLOCI_URL/_floci/ui`. The console is a server-side app - it reports the endpoint it uses
+through `/api/health` - so it works whether or not the browser can reach Floci's own address.
+
+With `EDGE_TLS_ENABLED=true` and phase 25 having run, phase 45 also applies
+`floci/console-tls.yaml`: a `Certificate` from the internal issuer, an HTTPS listener on its own
+`Gateway` (Cilium announces it from the same L2 pool, so it is one more address beside
+`FLOCI_LB_IP`) and an `HTTPRoute` that ExternalDNS publishes as
+`floci-ui.<LOCAL_DOMAIN>`. Without phase 25 the console gets a `LoadBalancer` Service of its own
+and serves plain HTTP; it never claims a hostname twice, because an annotated ClusterIP would
+publish its cluster-internal address as the record for a host you type in a browser.
+
 The chart is not published as an OCI chart or chart repo, so phase 45 clones the pinned
 `FLOCI_CHART_REF` tag of the project into `.bootstrap-cache/floci-charts` and installs
 `charts/floci` from it, the same way phase 30 uses the vendored scripts of the GitLab chart
@@ -240,6 +271,70 @@ cache. That tag also selects the image tag: the chart's own `appVersion` lags re
 Only AWS is provisioned. Floci also ships `floci-az`, `floci-gcp` and `floci-oci` for the
 other clouds, each a separate release with its own port and address - copy the phase and
 the values template if you need one.
+
+## HTTPS in the local zone (optional, phase 25)
+
+Every URL above is plain HTTP. For `curl`, Terraform and the aws CLI that is a non-issue; in a
+browser it is a warning page on every visit, and a browser is where GitLab and the Floci console
+actually get used.
+
+A publicly trusted certificate cannot fix this: `example.internal` does not resolve on the public
+internet, so no CA can complete a DNS-01 or HTTP-01 challenge for it. The only certificate a
+browser accepts without a click is one that chains to a CA the browser already trusts - so the
+choice is not "with or without a CA", it is "a CA you created and imported, or none". Phase 25
+makes that CA with cert-manager rather than with openssl files that quietly expire:
+
+```text
+tls/10-selfsigned-issuer.yaml   signs the CA certificate, once
+tls/20-ca-certificate.yaml      the CA itself (isCA, 10 years, key kept across renewals)
+tls/30-cluster-issuer.yaml      ClusterIssuer `internal`, what every certificate references
+tls/40-wildcard-certificate.yaml  *.example.internal, in secret cert-manager/edge-wildcard-tls
+```
+
+One import then covers every host in the zone: the leaf certificates differ (90 days, renewed at
+30) and the chain does not. Phase 25 exports the CA's public half to `EDGE_TLS_CA_FILE` and, since
+it runs as root, imports it into this host with `scripts/trust-edge-ca.sh`.
+
+Other machines need the same file - each in its own trust store:
+
+```bash
+# Debian/Ubuntu (curl, Go/Node/Python clients, and p11-kit-aware apps)
+sudo cp edge-ca.pem /usr/local/share/ca-certificates/bootstrapper-local.pem
+sudo update-ca-certificates                       # or: sudo trust anchor --store edge-ca.pem
+# the script does this plus ~/.pki/nssdb, which Chromium-family browsers read as well:
+sudo env CA_OWNER=$(id -un) CA_FILE=./edge-ca.pem bash scripts/trust-edge-ca.sh
+# Fedora/RHEL family
+sudo cp edge-ca.pem /etc/pki/ca-trust/source/anchors/ && sudo update-ca-trust
+# macOS client
+sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain edge-ca.pem
+# Firefox keeps its own store: about:preferences#certificates -> Authorities -> Import
+```
+
+What uses the issuer today is the Floci console (phase 45, see above). GitLab still has only a
+port-80 listener on `gitlab-gw`, so `https://gitlab.example.internal` does not exist yet - the
+chart owns that Gateway and a `helm upgrade` of the GitLab release is free to overwrite a listener
+added beside it. When you want it, add the listener through the GitLab chart's own ingress/TLS
+values rather than by editing the live object; the certificate side is already done, because the
+listener only has to reference the wildcard Secret that exists:
+
+```yaml
+tls:
+  mode: Terminate
+  certificateRefs: [{ name: edge-wildcard-tls, kind: Secret }]   # in namespace cert-manager
+```
+
+Check a served certificate from here without a browser:
+
+```bash
+host=floci-ui.example.internal
+curl -sSI --max-time 10 "https://$host/api/health" | head -1
+openssl s_client -connect "$host:443" -servername "$host" </dev/null 2>/dev/null \
+  | openssl x509 -noout -subject -issuer -dates
+```
+
+`curl` reporting `unable to get local issuer certificate` means the certificate is fine and this
+host's trust store is not: re-run `sudo env CA_OWNER=$(id -un) CA_FILE=<EDGE_TLS_CA_FILE> bash
+scripts/trust-edge-ca.sh`.
 
 ## Host DNS behavior
 
@@ -316,6 +411,15 @@ while the host and the cluster disagree about `NODE_IP`.
 
 The scripts are intended to be rerun.
 
+They can be rerun as root or as your own user - what makes a rerun safe is the cluster's own
+idempotency (`helm upgrade --install`, `kubectl apply`), not who ran it. The files the phases
+generate in this repository are the exception: `.bootstrap-cache/` (the Floci and GitLab chart
+checkouts, `edge-ca.pem`) and `.bootstrap-values/` have to be writable by whichever user runs the
+next phase, so a phase running under `sudo` hands what it creates to the user who ran `sudo`.
+Directories left behind by an older version can still be root-owned, which shows up as
+`Permission denied` or git's `dubious ownership`; `sudo chown -R "$USER" .bootstrap-cache
+.bootstrap-values` settles it once.
+
 Useful commands:
 
 ```bash
@@ -345,9 +449,10 @@ If host config does not match current `config.env`, `bootstrap-all.sh` will ask 
 
 `--uninstall` removes the in-cluster workloads (Flux, GitLab + its CloudNativePG/
 Valkey/Garage dependencies, ExternalDNS, the local-dns etcd/CoreDNS stack and their
-PVCs, Floci and its namespace when enabled, the image-pull secret, and the Cilium
-release when `K3S_CNI=cilium`), then reverts the host config (resolver drop-in,
-`/etc/hosts` zone records, root marker) when run with root. Every step is bounded
+PVCs, Floci with its console and namespace when enabled, cert-manager and the internal
+CA when enabled, the image-pull secret, and the Cilium release when `K3S_CNI=cilium`),
+then reverts the host config (resolver drop-in, `/etc/hosts` zone records, root marker,
+and the CA anchor phase 25 imported) when run with root. Every step is bounded
 by `timeout` and never waits (`flux uninstall` and `helm --wait` are deliberately
 avoided because they hang once GitLab is unreachable); namespaces stuck in
 `Terminating` get their stale Flux/CloudNativePG finalizers stripped. Run it as

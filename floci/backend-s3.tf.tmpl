@@ -1,0 +1,35 @@
+# Rendered by bootstrap.sh phase 45 from floci/backend-s3.tf.tmpl. Phase 45 overwrites
+# this file as long as the first line above is intact; edit that line away (or set
+# FLOCI_BACKEND_TF_FILE) and the phase leaves your file alone.
+#
+# Terraform's own state lives in Floci too: the state object in the emulated S3 bucket,
+# the lock in the emulated DynamoDB table. Phase 45 creates both (FLOCI_TF_STATE_BUCKET,
+# FLOCI_TF_LOCK_TABLE, FLOCI_SEED_TF_BACKEND) because `terraform init` cannot create the
+# backend it is about to use.
+#
+# The address is spelled out here because a backend block cannot reference variables. It is
+# the same URL as FLOCI_URL and var.floci_endpoint; to change it without editing this file:
+#
+#   terraform init -reconfigure -backend-config=endpoint=${FLOCI_URL} \
+#                  -backend-config=dynamodb_endpoint=${FLOCI_URL}
+#
+# use_path_style must stay true: the private zone has no wildcard, so a bucket name would
+# otherwise have to be a hostname (<bucket>.floci.<zone>) that nothing answers for. Any
+# credentials work, but these 12 digits are the account Floci stores the state object in,
+# the same account as everything else here (FLOCI_DEFAULT_ACCOUNT_ID).
+
+terraform {
+  backend "s3" {
+    bucket                      = "${FLOCI_TF_STATE_BUCKET}"
+    key                         = "bootstrapper-examples-terraform-aws/terraform.tfstate"
+    region                      = "${FLOCI_DEFAULT_REGION}"
+    endpoint                    = "${FLOCI_URL}"
+    dynamodb_endpoint           = "${FLOCI_URL}"
+    dynamodb_table              = "${FLOCI_TF_LOCK_TABLE}"
+    access_key                  = "${FLOCI_DEFAULT_ACCOUNT_ID}"
+    secret_key                  = "test"
+    skip_credentials_validation = true
+    skip_region_validation      = true
+    use_path_style              = true
+  }
+}

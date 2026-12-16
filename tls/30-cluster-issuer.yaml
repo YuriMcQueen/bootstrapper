@@ -1,0 +1,21 @@
+# The Issuer every real certificate asks for (`issuerRef: {kind: ClusterIssuer, name: internal}`),
+# because it chains to the CA from 20-ca-certificate.yaml instead of inventing a new one per
+# Certificate. This is what makes one import in a browser's trust store cover every host in the
+# zone: the leaves differ, the chain does not.
+#
+# A CA-based ClusterIssuer has none of the self-signed restriction, so phase 25 only needs this one
+# cluster-wide object.
+#
+# `secretName` and not a secretRef with a namespace: a ClusterIssuer is cluster-scoped, so it reads
+# the signing key from the namespace its controller was started with (--cluster-resource-namespace,
+# which the cert-manager chart sets to its own release namespace). Phase 25 puts the CA Secret in
+# that same namespace, so the two agree for any CERT_MANAGER_NAMESPACE without saying it twice.
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: ${EDGE_TLS_ISSUER}
+  labels:
+    app.kubernetes.io/part-of: edge-tls
+spec:
+  ca:
+    secretName: ${EDGE_TLS_CA_SECRET}

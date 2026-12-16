@@ -122,6 +122,14 @@ kubectl -n floci exec deploy/floci -- env \
 - **State survives** an `apply` followed by a reboot: `FLOCI_STORAGE_MODE=hybrid` flushes
   to the `FLOCI_STORAGE_SIZE` PVC. Set `FLOCI_PERSISTENCE=false` only if losing the
   emulated cloud on every pod replacement is acceptable.
+- **What that does not cover** is a pod that never shut down: `kubectl delete pod --force
+  --grace-period=0`, an OOM kill or a node that loses power comes back from the last snapshot,
+  so resources created since it are gone from Floci while OpenTofu still lists them. The tell is
+  a `terraform plan` that wants to create a stack you already applied. Decide which side is
+  right, then either `terraform apply` to rebuild the emulator or `terraform state rm` what
+  should stay gone. The state file itself lives in the emulated S3 bucket, so a reset that
+  reaches `tfstate` takes the state with it - the phase recreates the bucket, never the object
+  inside it.
 - **OpenTofu** works the same way: it speaks the same provider protocol, and Floci's own
   compatibility suite runs both.
 
@@ -140,3 +148,5 @@ kubectl -n floci exec deploy/floci -- env \
 | Everything plans to be recreated | The account id changed (`access_key`, or `FLOCI_DEFAULT_ACCOUNT_ID`), or the pod lost its data (`FLOCI_PERSISTENCE`). |
 | `terraform apply` works, an SDK client gets a queue URL it cannot reach | `floci.baseUrl` is the in-cluster Service address: set `FLOCI_URL` and rerun phase 45. |
 | After changing `FLOCI_PORT`/`FLOCI_URL`, `plan` reports the SQS queue as gone and wants to recreate it | Floci puts its base URL inside the ids it hands back (`aws_sqs_queue`'s id is the `QueueUrl`), so the ids in the state no longer exist under the new URL. Rerun phase 45, `terraform init -reconfigure` (the backend's endpoint moved with it) and let `apply` recreate them: the same objects, spelled differently. |
+| `Could not connect to the endpoint URL` from inside a container, while the same command works on the host | Docker's bridge network cannot reach this cluster's LoadBalancer or node-port addresses (the host answers for them through Cilium's eBPF datapath on the host interface, and forwarded traffic from `docker0` is not part of that path — `192.168.100.70:80` fails the same way as `floci.<zone>`, so it is not a Floci problem). This example is meant to run on the host; in a container use `docker run --network=host`. |
+| `error: x509: certificate signed by unknown authority` on an https endpoint | The certificate from phase 25 is fine; this machine has not imported its CA. Copy `EDGE_TLS_CA_FILE` there and import it (`scripts/trust-edge-ca.sh`, or the per-OS one-liners in the top-level README). |

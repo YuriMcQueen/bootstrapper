@@ -1,0 +1,135 @@
+# Floci's web console as an ordinary pod, applied by bootstrap.sh phase 45 (floci/console.yaml is
+# the template; the applied copy lives in .bootstrap-values).
+#
+# Why this file exists: upstream starts the console as a Docker sidecar on the first
+# http://<floci>/_floci/ui request (pull floci/floci-ui, `docker run -p 4500:4500`, redirect). A
+# Kubernetes pod has no Docker daemon - the chart's own docs advertise that as the point of the
+# Kubernetes executor - so that request fails with DockerUnavailableException and no console. The
+# console itself has no Docker dependency at all: the Console Contract (docs/ui/console-contract.md)
+# asks a console to listen on $PORT, serve GET /api/health and read AWS_ENDPOINT_URL. Running the
+# same image as a second pod is the whole workaround, and it needs neither the host's Docker
+# socket nor a privileged container.
+#
+# The browser only ever talks to this pod: the console is a server-side app (it reports the
+# endpoint it uses through /api/health), so FLOCI_URL is not involved here and the console does
+# not break when the zone record moves.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ${FLOCI_CONSOLE_NAME}
+  namespace: ${FLOCI_NAMESPACE}
+  labels:
+    # Deliberately NOT app.kubernetes.io/name=floci: that is the selector of Floci's own Service,
+    # so a console pod carrying it would start receiving AWS API traffic.
+    app.kubernetes.io/name: ${FLOCI_CONSOLE_NAME}
+    app.kubernetes.io/part-of: floci
+spec:
+  replicas: 1
+  # The console is stateless, but two of them behind one Service buys nothing and doubles the
+  # image pull, so replace rather than roll.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ${FLOCI_CONSOLE_NAME}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ${FLOCI_CONSOLE_NAME}
+        app.kubernetes.io/part-of: floci
+    spec:
+      securityContext:
+        # The image sets no USER (it runs ./server from /app), so the pod decides. 65532 is the
+        # nobody uid; the binary needs no writable path, which is what makes the read-only root
+        # filesystem below possible.
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: console
+          image: ${FLOCI_CONSOLE_IMAGE}
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: ${FLOCI_CONSOLE_PORT}
+          env:
+            # The contract's structural pair: PORT is where the console listens, AWS_ENDPOINT_URL
+            # is where it looks for Floci. FLOCI_ENDPOINT is the same value for a console that
+            # predates the contract, FLOCI_INFO_URL is the v2 manifest, FLOCI_CLOUD tells a
+            # multi-cloud console which emulator this is.
+            - name: PORT
+              value: "${FLOCI_CONSOLE_PORT}"
+            - name: AWS_ENDPOINT_URL
+              value: "http://floci.${FLOCI_NAMESPACE}.svc.cluster.local:${FLOCI_PORT}"
+            - name: FLOCI_ENDPOINT
+              value: "http://floci.${FLOCI_NAMESPACE}.svc.cluster.local:${FLOCI_PORT}"
+            - name: FLOCI_INFO_URL
+              value: "http://floci.${FLOCI_NAMESPACE}.svc.cluster.local:${FLOCI_PORT}/_floci/info"
+            - name: FLOCI_CLOUD
+              value: aws
+            # The Service port (FLOCI_PORT), not the container's 4566: this is a client of the
+            # Service, and in-cluster clients are exactly what that port is for.
+            - name: AWS_REGION
+              value: ${FLOCI_DEFAULT_REGION}
+            - name: AWS_DEFAULT_REGION
+              value: ${FLOCI_DEFAULT_REGION}
+            # Placeholders from the contract. Floci accepts any non-empty pair, but the key's 12
+            # digits select the account, so these read the same account the chart configured -
+            # `test` would show a different (empty) set of buckets than Terraform created.
+            - name: AWS_ACCESS_KEY_ID
+              value: test
+            - name: AWS_SECRET_ACCESS_KEY
+              value: test
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 25m
+              memory: 96Mi
+            limits:
+              cpu: "1"
+              # The image ships a dev-mode Node server, which is looser with memory than a built
+              # bundle; the limit is a guard against a leak, not a budget.
+              memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ${FLOCI_CONSOLE_NAME}
+  namespace: ${FLOCI_NAMESPACE}
+  labels:
+    app.kubernetes.io/name: ${FLOCI_CONSOLE_NAME}
+    app.kubernetes.io/part-of: floci
+  annotations:
+${FLOCI_CONSOLE_SERVICE_ANNOTATIONS}
+spec:
+  # ClusterIP with phase 25 (a Gateway route is what publishes the hostname then), LoadBalancer
+  # without it. Never both sources for one name: an annotated ClusterIP would publish its
+  # 10.43.x.x cluster address as the A record for a host clients type in a browser.
+  type: ${FLOCI_CONSOLE_SERVICE_TYPE}
+  selector:
+    app.kubernetes.io/name: ${FLOCI_CONSOLE_NAME}
+  ports:
+    - name: http
+      port: ${FLOCI_CONSOLE_PORT}
+      targetPort: http
