@@ -1,0 +1,77 @@
+# Rendered by bootstrap.sh phase 45 (FLOCI_VARS) into
+# .bootstrap-values/floci-values.yaml and handed to the upstream chart
+# charts/floci of https://github.com/floci-io/floci, checked out at FLOCI_CHART_REF
+# under .bootstrap-cache/floci-charts.
+#
+# Every key below belongs to THAT chart, not to this repo, and the chart ships a JSON
+# schema: a misspelled key or wrong type fails `helm install` instead of being ignored.
+# Reference: <checkout>/charts/floci/values.yaml.
+#
+# Terraform/SDK clients reach Floci at $FLOCI_URL. The AWS provider needs an `endpoints`
+# entry per service and `s3_use_path_style = true`: Floci answers on one port, and the
+# private zone has no wildcard for bucket.<host> virtual-host addressing.
+# Working configuration: examples/terraform-aws/.
+
+image:
+  repository: ${FLOCI_IMAGE}
+  # Empty means the chart's appVersion, and that lags the releases (chart 0.2.0 still
+  # declares 2.4.0), so bootstrap pins the image to the same release as the checkout.
+  tag: "${FLOCI_IMAGE_VERSION}"
+  # "compat" adds Python 3, the AWS CLI and boto3 inside the pod. Needed only to run
+  # `aws` in the pod (FLOCI_SEED_TF_BACKEND does that) or by init hooks that call aws.
+  variant: "${FLOCI_IMAGE_VARIANT}"
+
+floci:
+  # FLOCI_BASE_URL: the base of every URL Floci puts in its RESPONSES - SQS QueueUrl,
+  # presigned S3 URLs, Lambda invoke URLs. The chart defaults it to the in-cluster
+  # Service address, so a client on the workstation would be handed
+  # http://floci.floci.svc.cluster.local:4566 and fail. The zone name is the one address
+  # both the cluster and a laptop can resolve.
+  baseUrl: "${FLOCI_URL}"
+  defaultRegion: "${FLOCI_DEFAULT_REGION}"
+  # Any non-empty key works, but a 12-digit access key is also the account Floci
+  # isolates resources by, so keep this stable or terraform state will "lose" buckets.
+  defaultAccountId: "${FLOCI_DEFAULT_ACCOUNT_ID}"
+
+  storage:
+    # hybrid: in-RAM speed, flushed every few seconds, so an emulator restarted
+    # mid-`terraform apply` does not forget the resources it just created.
+    # memory = CI-fast but lossy; wal = most durable, slowest.
+    mode: "${FLOCI_STORAGE_MODE}"
+
+  lambda:
+    # kubernetes runs every Lambda execution environment as a pod, the only mode that
+    # works without a Docker daemon in this cluster (the chart's schema accepts exactly
+    # "kubernetes" and "docker" - there is no "off" switch: the Lambda API is always up,
+    # functions just only execute when something invokes them). rbac.create below is what
+    # lets Floci create those pods.
+    executor: ${FLOCI_LAMBDA_EXECUTOR}
+    kubernetes:
+      # Floci treats every Floci-labelled Lambda pod in this namespace as its own and
+      # sweeps the rest, so never point two releases at one namespace. Empty means the
+      # release namespace, which is right while this is the only release.
+      namespace: "${FLOCI_LAMBDA_NAMESPACE}"
+
+persistence:
+  # /app/data on a PersistentVolumeClaim (k3s local-path). Without it the bucket you
+  # terraform-applied yesterday is gone after the next pod restart, whatever the mode.
+  enabled: ${FLOCI_PERSISTENCE}
+  size: ${FLOCI_STORAGE_SIZE}
+
+rbac:
+  # Role/RoleBinding for the Kubernetes Lambda executor: pods create/get/list/delete in
+  # the Lambda namespace, plus pods/log. Least privilege, namespaced, no cluster role.
+  create: true
+
+service:
+  # LoadBalancer when the Cilium L2 pool from phase 15 exists; ClusterIP otherwise, and
+  # then `kubectl -n ${FLOCI_NAMESPACE} port-forward svc/floci ${FLOCI_PORT}:${FLOCI_PORT}`.
+  type: ${FLOCI_SERVICE_TYPE}
+  port: ${FLOCI_PORT}
+  # Written by ensure_floci() in bootstrap.sh: the hostname ExternalDNS publishes, plus
+  # io.cilium/lb-ipam-ips when FLOCI_LB_IP pins an address. The generated lines carry
+  # their own four-space indent, because the placeholder below sits at column 0 and the
+  # chart's values schema rejects a key that lands next to `annotations` instead of under
+  # it - `helm install` then fails with "Additional property ... is not allowed".
+  annotations:
+${FLOCI_SERVICE_ANNOTATIONS}

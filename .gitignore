@@ -10,3 +10,11 @@ config.env
 # Local admin kubeconfig copies (never commit cluster credentials)
 k3s.yaml
 kubeconfig
+# Terraform state and provider plugins from examples/terraform-aws
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+# Rendered by phase 45 with the operator's Floci address (templates: floci/*.tmpl)
+examples/terraform-aws/backend_s3.tf
+examples/terraform-aws/terraform.tfvars

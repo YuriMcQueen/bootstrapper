@@ -59,7 +59,7 @@ write_if_not_dry() {
   cat > "$file"
 }
 
-PHASES=("10:k3s-prep" "15:cilium" "20:local-dns" "30:external-deps" "40:gitlab" "50:project" "60:secrets" "70:flux" "80:push-infra" "90:verify")
+PHASES=("10:k3s-prep" "15:cilium" "20:local-dns" "30:external-deps" "40:gitlab" "45:floci" "50:project" "60:secrets" "70:flux" "80:push-infra" "90:verify")
 if [ "$LIST" = 1 ]; then printf '%s\n' "${PHASES[@]}"; exit 0; fi
 
 [ -f "$CONFIG_FILE" ] || die "missing $CONFIG_FILE  (cp config.example.env config.env)"
@@ -87,6 +87,9 @@ GITLAB_HELM_GIT_PLUGIN_URL="${GITLAB_HELM_GIT_PLUGIN_URL:-https://github.com/asl
 GITLAB_SSH_PORT="${GITLAB_SSH_PORT:-2222}"
 GITLAB_RUNNER_INSTALL="${GITLAB_RUNNER_INSTALL:-true}"
 GITLAB_RUNNER_CONCURRENT="${GITLAB_RUNNER_CONCURRENT:-2}"
+# Only jobs that build images (`services: [docker:dind]`) need a privileged pod,
+# so the default keeps the cluster closed until a pipeline actually asks for it.
+GITLAB_RUNNER_PRIVILEGED="${GITLAB_RUNNER_PRIVILEGED:-false}"
 EXTERNAL_DNS_CHART_VERSION="${EXTERNAL_DNS_CHART_VERSION:-1.20.0}"
 
 # k3s install / detection (phase 10). K3S_INSTALL=false only detects, never installs.
@@ -163,6 +166,68 @@ if [ -z "$AGE_KEY_PATH" ]; then
   unset _age_home
 fi
 
+# --- Floci (phase 45): a local emulation of the AWS API (https://floci.io) -----------
+# For Terraform/OpenTofu work that would otherwise need a real cloud account: point the
+# AWS provider at Floci's endpoint and `plan`/`apply` against it. Opt-in, because it
+# pulls an image and claims a namespace plus one LoadBalancer address.
+# The upstream chart is not published as an OCI chart or chart repo - it only exists in
+# the git repository - so phase 45 checks out FLOCI_CHART_REF and installs `charts/floci`
+# from that checkout, the same way phase 30 uses the vendored scripts of the GitLab
+# chart checkout. FLOCI_CHART_REF also sets the default image tag: the chart's own
+# appVersion lags releases (chart 0.2.0 declares 2.4.0 while release 2.7.0 is current),
+# so pinning both to one release keeps the templates and the image in step.
+FLOCI_ENABLED="${FLOCI_ENABLED:-false}"
+FLOCI_CHART_REF="${FLOCI_CHART_REF:-2.7.0}"
+FLOCI_CHART_REPO_URL="${FLOCI_CHART_REPO_URL:-https://github.com/floci-io/floci.git}"
+FLOCI_CHART_CACHE_DIR="${FLOCI_CHART_CACHE_DIR:-.bootstrap-cache/floci-charts}"
+FLOCI_NAMESPACE="${FLOCI_NAMESPACE:-floci}"
+FLOCI_RELEASE="${FLOCI_RELEASE:-floci}"
+# Address clients use. It must resolve for the CLIENT, not only inside the cluster,
+# because Floci puts this base URL inside its own responses (SQS QueueUrl, presigned
+# S3 URLs). The private zone from phase 20 answers on this host and on the LAN.
+FLOCI_HOST="${FLOCI_HOST:-floci.${LOCAL_DOMAIN}}"
+FLOCI_PORT="${FLOCI_PORT:-4566}"
+FLOCI_URL="${FLOCI_URL:-http://${FLOCI_HOST}:${FLOCI_PORT}}"
+# LoadBalancer type by default: Cilium takes the address from the L2 pool announced in
+# phase 15 and validates it is unused; ExternalDNS then points FLOCI_HOST at whatever
+# address it got, so the URL above never has to change. Set an IPv4 here to pin one
+# (it must be inside the pool), or FLOCI_SERVICE_TYPE=ClusterIP to stay in-cluster.
+FLOCI_LB_IP="${FLOCI_LB_IP:-}"
+FLOCI_SERVICE_TYPE="${FLOCI_SERVICE_TYPE:-LoadBalancer}"
+FLOCI_IMAGE="${FLOCI_IMAGE:-floci/floci}"
+FLOCI_IMAGE_VERSION="${FLOCI_IMAGE_VERSION:-$FLOCI_CHART_REF}"
+# "compat" = image variant with Python 3, the AWS CLI and boto3. Required for the
+# in-pod `aws` call that seeds the DynamoDB table the Terraform state backend wants,
+# and by any init hook that shells out to `aws`. Empty selects the smaller image.
+FLOCI_IMAGE_VARIANT="${FLOCI_IMAGE_VARIANT:-compat}"
+# /app/data on a PersistentVolumeClaim, so a re-applied stack survives a pod restart.
+FLOCI_PERSISTENCE="${FLOCI_PERSISTENCE:-true}"
+FLOCI_STORAGE_SIZE="${FLOCI_STORAGE_SIZE:-2Gi}"
+# hybrid = RAM speed with periodic flushes to disk (survives a restart, good default);
+# memory = fastest but gone on restart; wal = most durable, slowest.
+FLOCI_STORAGE_MODE="${FLOCI_STORAGE_MODE:-hybrid}"
+# Lambda execution environments run as pods (no Docker daemon in this cluster); the
+# chart's schema accepts only "kubernetes" and "docker".
+FLOCI_LAMBDA_EXECUTOR="${FLOCI_LAMBDA_EXECUTOR:-kubernetes}"
+# Namespace for those pods; empty = FLOCI_NAMESPACE. Never point two Floci releases at
+# one namespace: each sweeps the other's execution-environment pods away.
+FLOCI_LAMBDA_NAMESPACE="${FLOCI_LAMBDA_NAMESPACE:-}"
+# A 12-digit account id is also the key Floci isolates resources by. Change it later and
+# existing buckets/tables look like they vanished, so set it once and keep it.
+FLOCI_DEFAULT_ACCOUNT_ID="${FLOCI_DEFAULT_ACCOUNT_ID:-000000000000}"
+FLOCI_DEFAULT_REGION="${FLOCI_DEFAULT_REGION:-us-east-1}"
+# `terraform init` with the S3+DynamoDB state backend fails until the state bucket and the
+# lock table exist, so phase 45 creates both once the pod is Ready (needs the compat
+# image). The names are the ones upstream documents in docs/getting-started/terraform.md.
+FLOCI_SEED_TF_BACKEND="${FLOCI_SEED_TF_BACKEND:-true}"
+FLOCI_TF_STATE_BUCKET="${FLOCI_TF_STATE_BUCKET:-tfstate}"
+FLOCI_TF_LOCK_TABLE="${FLOCI_TF_LOCK_TABLE:-tflock}"
+# Phase 45 renders the example root's two address-bearing files (floci/*.tmpl), because a
+# backend block cannot reference variables and an explicit `endpoints` block outranks
+# AWS_ENDPOINT_URL, so an export alone is not enough. Repo-relative or absolute.
+FLOCI_BACKEND_TF_FILE="${FLOCI_BACKEND_TF_FILE:-examples/terraform-aws/backend_s3.tf}"
+FLOCI_TFVARS_FILE="${FLOCI_TFVARS_FILE:-examples/terraform-aws/terraform.tfvars}"
+
 # Cluster access: the cluster/user/context names scripts/install-kubeconfig.sh
 # merges this k3s into under the operator's kubeconfig. Deliberately not k3s's own
 # `default`, so a merge cannot collide with an unrelated cluster of the same name.
@@ -233,6 +298,11 @@ DEP_VALUES_FILE="${GITLAB_DEP_VALUES_FILE:-$GITLAB_CHART_CACHE_DIR/.values/dev-e
 case "$DEP_VALUES_FILE" in
   /*) ;;
   *) DEP_VALUES_FILE="$REPO_DIR/$DEP_VALUES_FILE" ;;
+esac
+# Same repo-relative-or-absolute rule for the Floci checkout (phase 45).
+case "$FLOCI_CHART_CACHE_DIR" in
+  /*) FLOCI_CHART_CACHE="$FLOCI_CHART_CACHE_DIR" ;;
+  *)  FLOCI_CHART_CACHE="$REPO_DIR/$FLOCI_CHART_CACHE_DIR" ;;
 esac
 ROOT_COMMANDS_FILE="$OUTPUT_DIR/root-commands.sh"
 
@@ -320,7 +390,12 @@ render_vars() {
   envsubst "$(printf '$%s ' $vars)"
 }
 
-VALUES_VARS="LOCAL_DOMAIN GITLAB_HOST REGISTRY_HOST NODE_IP GITLAB_LB_IP GITLAB_URL GITLAB_SSH_PORT GITLAB_RUNNER_INSTALL GITLAB_RUNNER_CONCURRENT GATEWAY_INSTALL_ENVOY GATEWAY_CONFIGURE_ENVOY GATEWAY_CLASS_NAME GATEWAY_CLASS_ENABLED"
+VALUES_VARS="LOCAL_DOMAIN GITLAB_HOST REGISTRY_HOST NODE_IP GITLAB_LB_IP GITLAB_URL GITLAB_SSH_PORT GITLAB_RUNNER_INSTALL GITLAB_RUNNER_CONCURRENT GITLAB_RUNNER_PRIVILEGED IMAGE_PULL_SECRET_NAME GATEWAY_INSTALL_ENVOY GATEWAY_CONFIGURE_ENVOY GATEWAY_CLASS_NAME GATEWAY_CLASS_ENABLED"
+
+# floci/values.yaml is a chart-values file, so these are the only names it may use.
+# FLOCI_SERVICE_ANNOTATIONS is not a config key: ensure_floci() builds the YAML block
+# (ExternalDNS hostname + optional pinned pool address) and exports it here.
+FLOCI_VARS="FLOCI_IMAGE FLOCI_IMAGE_VERSION FLOCI_IMAGE_VARIANT FLOCI_URL FLOCI_DEFAULT_REGION FLOCI_DEFAULT_ACCOUNT_ID FLOCI_STORAGE_MODE FLOCI_LAMBDA_EXECUTOR FLOCI_LAMBDA_NAMESPACE FLOCI_PERSISTENCE FLOCI_STORAGE_SIZE FLOCI_SERVICE_TYPE FLOCI_PORT FLOCI_NAMESPACE FLOCI_SERVICE_ANNOTATIONS"
 
 # envsubst only reads the exported environment. The `${VAR:-default}` values set
 # above (ETCD_IMAGE, ETCD_STORAGE_SIZE, EXTERNAL_DNS_OWNER_ID, NODE_IP fallback…)
@@ -328,7 +403,7 @@ VALUES_VARS="LOCAL_DOMAIN GITLAB_HOST REGISTRY_HOST NODE_IP GITLAB_LB_IP GITLAB_
 # render_vars/render_template substitutes. Without this, e.g. the etcd image and
 # storage request render empty and the StatefulSet is rejected by the API.
 # shellcheck disable=SC2086
-export $DNS_VARS $VALUES_VARS
+export $DNS_VARS $VALUES_VARS $FLOCI_VARS
 
 render_template() {
   local src="$1" dst="$2" vars="$3"
@@ -1029,6 +1104,167 @@ p20_local_dns() {
   apply_root_dns || true
 }
 
+# The Floci Helm chart lives only in the project repository (no OCI chart, no chart
+# repo), so get that checkout the way phase 30 gets the GitLab chart's scripts. A
+# single-branch clone cannot check out a tag it did not fetch, so no --depth here.
+ensure_floci_chart() {
+  if [ "$DRY" = 1 ]; then
+    printf '   [dry] clone -b %s %s -> %s (when absent)\n' \
+      "$FLOCI_CHART_REF" "$FLOCI_CHART_REPO_URL" "$FLOCI_CHART_CACHE"
+    return 0
+  fi
+  if [ ! -d "$FLOCI_CHART_CACHE/.git" ]; then
+    log "cloning $FLOCI_CHART_REPO_URL@$FLOCI_CHART_REF -> $FLOCI_CHART_CACHE"
+    git clone --quiet --branch "$FLOCI_CHART_REF" "$FLOCI_CHART_REPO_URL" "$FLOCI_CHART_CACHE" \
+      || die "could not clone $FLOCI_CHART_REPO_URL (network, or FLOCI_CHART_REF=$FLOCI_CHART_REF is not a release tag)"
+  fi
+  # FLOCI_CHART_REF may have moved since the clone was made, and a clone of another tag
+  # has not fetched that tag, so fetch before insisting on it.
+  git -C "$FLOCI_CHART_CACHE" rev-parse --verify --quiet "refs/tags/$FLOCI_CHART_REF" >/dev/null \
+    || git -C "$FLOCI_CHART_CACHE" fetch --quiet --tags origin \
+    || warn "could not fetch tags in $FLOCI_CHART_CACHE"
+  git -C "$FLOCI_CHART_CACHE" checkout --quiet --detach "refs/tags/$FLOCI_CHART_REF" \
+    || die "cannot check out $FLOCI_CHART_REF in $FLOCI_CHART_CACHE"
+  [ -f "$FLOCI_CHART_CACHE/charts/floci/Chart.yaml" ] \
+    || die "no charts/floci in $FLOCI_CHART_CACHE@$FLOCI_CHART_REF: is $FLOCI_CHART_REF a Floci release tag?"
+}
+
+# Two files in the example Terraform root have to carry the operator's Floci address, and
+# neither can be fed from the shell:
+#
+#   backend_s3.tf    a backend block cannot reference variables at all
+#   terraform.tfvars Terraform reads it on its own, so `terraform plan` needs no exports -
+#                    and an export would not have worked anyway: the provider's `endpoints`
+#                    block is explicit configuration, which outranks AWS_ENDPOINT_URL, so
+#                    exporting that alone still dials the fallback in variables.tf.
+#
+# Files the operator edited by hand (marker line gone) are left alone.
+FLOCI_GENERATED_MARKER='# Rendered by bootstrap.sh phase 45'
+FLOCI_GENERATED_VARS="FLOCI_URL FLOCI_DEFAULT_REGION FLOCI_DEFAULT_ACCOUNT_ID FLOCI_TF_STATE_BUCKET FLOCI_TF_LOCK_TABLE"
+
+render_floci_generated_file() {
+  local tpl="$REPO_DIR/$1" dst="$2"
+  case "$dst" in /*) ;; *) dst="$REPO_DIR/$dst" ;; esac
+  [ -f "$tpl" ] || return 0
+  if [ "$DRY" = 1 ]; then
+    printf '   [dry] render %s -> %s (kept when edited by hand)\n' "$tpl" "$dst"
+    return 0
+  fi
+  local tmp; tmp="$(mktemp)"
+  # shellcheck disable=SC2086
+  export $FLOCI_GENERATED_VARS
+  # shellcheck disable=SC2086
+  envsubst "$(printf '$%s ' $FLOCI_GENERATED_VARS)" < "$tpl" > "$tmp"
+  mkdir -p "$(dirname "$dst")"
+  if [ -f "$dst" ] && ! head -n 5 "$dst" | grep -qF "$FLOCI_GENERATED_MARKER"; then
+    rm -f "$tmp"
+    warn "kept $dst: it is not a generated file. Delete it to let phase 45 write it."
+    return 0
+  fi
+  mv "$tmp" "$dst"
+  chmod 644 "$dst"
+  # The phases run as root; these two are meant to be read and edited by the operator.
+  [ -n "${SUDO_USER:-}" ] && chown "$SUDO_USER" "$dst" 2>/dev/null || true
+  log "wrote $dst"
+}
+
+# Install/upgrade Floci, wait for the pod to be Ready, then prepare the Terraform state
+# backend. Called from phase 45.
+ensure_floci() {
+  ensure_floci_chart
+
+  # The Service annotations carry the hostname ExternalDNS should publish (a LoadBalancer
+  # Service is one of the sources in dns/externaldns-values.yaml, which is also how the
+  # GitLab Gateway's address gets into the zone) and, when pinned, the address Cilium
+  # must hand out. Built here rather than in the template because envsubst has no
+  # conditionals: the lines are already indented for the `annotations:` key.
+  #
+  # The key has to be the fully qualified one: ExternalDNS only reads
+  # external-dns.alpha.kubernetes.io/hostname, and an annotation it does not know is
+  # silently ignored, so the Service gets an address and no A record and the only symptom
+  # is clients that cannot resolve the host.
+  FLOCI_SERVICE_ANNOTATIONS="    external-dns.alpha.kubernetes.io/hostname: $FLOCI_HOST"
+  # Cilium's LB IPAM only reads the pin on a LoadBalancer Service. On NodePort/ClusterIP it
+  # is inert, so it is left out rather than rendered and quietly ignored - the same class of
+  # dead annotation that costs an hour when the symptom is only "it does not resolve".
+  if [ -n "$FLOCI_LB_IP" ]; then
+    if [ "$FLOCI_SERVICE_TYPE" = LoadBalancer ]; then
+      FLOCI_SERVICE_ANNOTATIONS="$FLOCI_SERVICE_ANNOTATIONS
+    io.cilium/lb-ipam-ips: $FLOCI_LB_IP"
+    else
+      warn "ignored FLOCI_LB_IP=$FLOCI_LB_IP: only a LoadBalancer Service is given an address, this one is $FLOCI_SERVICE_TYPE"
+    fi
+  fi
+  export FLOCI_SERVICE_ANNOTATIONS
+
+  FLOCI_VALUES_FILE="${FLOCI_VALUES_FILE:-$VALUES_DIR/floci-values.yaml}"
+  render_template "$REPO_DIR/floci/values.yaml" "$FLOCI_VALUES_FILE" "$FLOCI_VARS"
+  render_floci_generated_file floci/backend-s3.tf.tmpl "$FLOCI_BACKEND_TF_FILE"
+  render_floci_generated_file floci/terraform.tfvars.tmpl "$FLOCI_TFVARS_FILE"
+
+  if [ "$DRY" = 1 ]; then
+    printf '   [dry] helm upgrade --install %s %s/charts/floci -n %s --create-namespace -f %s\n' \
+      "$FLOCI_RELEASE" "$FLOCI_CHART_CACHE" "$FLOCI_NAMESPACE" "$FLOCI_VALUES_FILE"
+    floci_seed_tf_backend
+    return 0
+  fi
+  need helm
+  need kubectl
+  helm upgrade --install "$FLOCI_RELEASE" "$FLOCI_CHART_CACHE/charts/floci" \
+    --namespace "$FLOCI_NAMESPACE" --create-namespace \
+    --wait --timeout 5m -f "$FLOCI_VALUES_FILE" \
+    || die "helm upgrade --install $FLOCI_RELEASE failed (--wait also waits for the LoadBalancer address): kubectl -n $FLOCI_NAMESPACE describe svc $FLOCI_RELEASE; kubectl -n $FLOCI_NAMESPACE describe pods -l app.kubernetes.io/name=floci; helm -n $FLOCI_NAMESPACE history $FLOCI_RELEASE"
+  log "Floci deployed: image $FLOCI_IMAGE:$FLOCI_IMAGE_VERSION${FLOCI_IMAGE_VARIANT:+-$FLOCI_IMAGE_VARIANT}, $FLOCI_URL"
+  floci_seed_tf_backend
+}
+
+# `terraform init` with the S3+DynamoDB state backend fails until the state bucket and the
+# lock table exist (upstream says the same: docs/getting-started/terraform.md), so create
+# them once. Best effort: existing objects, a disabled S3/DynamoDB or an image without the
+# aws CLI all only log.
+floci_seed_tf_backend() {
+  [ "$FLOCI_SEED_TF_BACKEND" = true ] || return 0
+  if [ -z "$FLOCI_IMAGE_VARIANT" ]; then
+    warn "FLOCI_SEED_TF_BACKEND needs the aws CLI inside the pod: set FLOCI_IMAGE_VARIANT=compat"
+    return 0
+  fi
+  if [ "$DRY" = 1 ]; then
+    printf '   [dry] kubectl -n %s exec <floci> -- aws s3api create-bucket %s + dynamodb create-table %s\n' \
+      "$FLOCI_NAMESPACE" "$FLOCI_TF_STATE_BUCKET" "$FLOCI_TF_LOCK_TABLE"
+    return 0
+  fi
+  local pod
+  pod="$(kubectl -n "$FLOCI_NAMESPACE" get pods -l app.kubernetes.io/name=floci \
+    -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)"
+  [ -n "$pod" ] || { warn "no Floci pod in $FLOCI_NAMESPACE, not seeding the Terraform backend"; return 0; }
+  # The AWS CLI refuses to sign a request without credentials and Floci accepts any
+  # non-empty secret, but the key's 12 digits ARE the account the objects live in, so it
+  # has to be FLOCI_DEFAULT_ACCOUNT_ID - the same account the chart configures. Talking to
+  # 127.0.0.1 keeps the seeding independent of the Service and the DNS record.
+  local -a aws=(env "AWS_ACCESS_KEY_ID=$FLOCI_DEFAULT_ACCOUNT_ID" AWS_SECRET_ACCESS_KEY=test
+    "AWS_DEFAULT_REGION=$FLOCI_DEFAULT_REGION" "AWS_ENDPOINT_URL=http://127.0.0.1:$FLOCI_PORT")
+  floci_aws() { kubectl -n "$FLOCI_NAMESPACE" exec "$pod" -- "${aws[@]}" aws "$@"; }
+
+  if floci_aws s3api head-bucket --bucket "$FLOCI_TF_STATE_BUCKET" >/dev/null 2>&1; then
+    log "Terraform backend: bucket $FLOCI_TF_STATE_BUCKET exists"
+  elif floci_aws s3api create-bucket --bucket "$FLOCI_TF_STATE_BUCKET" >/dev/null 2>&1; then
+    log "Terraform backend: created bucket $FLOCI_TF_STATE_BUCKET"
+  else
+    warn "Terraform backend: no state bucket. Create it: kubectl -n $FLOCI_NAMESPACE exec $pod -- aws s3api create-bucket --bucket $FLOCI_TF_STATE_BUCKET"
+  fi
+
+  if floci_aws dynamodb describe-table --table-name "$FLOCI_TF_LOCK_TABLE" >/dev/null 2>&1; then
+    log "Terraform backend: lock table $FLOCI_TF_LOCK_TABLE exists"
+  elif floci_aws dynamodb create-table --table-name "$FLOCI_TF_LOCK_TABLE" \
+         --attribute-definitions AttributeName=LockID,AttributeType=S \
+         --key-schema AttributeName=LockID,KeyType=HASH \
+         --billing-mode PAY_PER_REQUEST >/dev/null 2>&1; then
+    log "Terraform backend: created lock table $FLOCI_TF_LOCK_TABLE"
+  else
+    warn "Terraform backend: no lock table. Create it: kubectl -n $FLOCI_NAMESPACE exec $pod -- aws dynamodb create-table --table-name $FLOCI_TF_LOCK_TABLE --attribute-definitions AttributeName=LockID,AttributeType=S --key-schema AttributeName=LockID,KeyType=HASH --billing-mode PAY_PER_REQUEST"
+  fi
+}
+
 # helm 3 workaround for the vendored dev_dependencies.sh (see GITLAB_HELM_GIT_FIX).
 # Every check before the install is read-only, so a healthy or already-patched setup
 # never touches helm, and helm 4 (which knows --verify) is left alone entirely.
@@ -1095,6 +1331,45 @@ p40_gitlab() {
 
   kubectl -n "$GITLAB_NAMESPACE" get deploy,svc,pods || true
   wait_gitlab
+}
+
+p45_floci() {
+  log "45 floci: local AWS endpoint for Terraform/OpenTofu (opt-in)"
+  if [ "$FLOCI_ENABLED" != true ]; then
+    [ "$DRY" = 1 ] && printf '   [dry] FLOCI_ENABLED=%s -> skip Floci\n' "$FLOCI_ENABLED"
+    return 0
+  fi
+  [ "$DRY" != 1 ] && { need git; need helm; need kubectl; }
+  # Something has to announce the address or the Service stays Pending forever and the
+  # only hint is helm's "wa waited for load balancer". That is Cilium's L2 pool from
+  # phase 15; without Cilium, k3s ServiceLB answers on the node IP instead.
+  if [ "$FLOCI_SERVICE_TYPE" = LoadBalancer ]; then
+    local pools
+    pools="$(timeout 20 kubectl get ciliumloadbalancerippools.cilium.io -o name 2>/dev/null || true)"
+    if [ -z "$pools" ] && [ "$K3S_CNI" = cilium ]; then
+      if [ "$DRY" = 1 ]; then
+        printf '   [dry] no Cilium L2 pool -> set FLOCI_LB_IP=%s or FLOCI_SERVICE_TYPE=NodePort\n' "$NODE_IP"
+      else
+        warn "Cilium is the CNI but no LoadBalancer IP pool is announced, so a LoadBalancer Service would never get an address."
+        die "Set FLOCI_LB_IP=$NODE_IP to let k3s ServiceLB answer on the node IP, or FLOCI_SERVICE_TYPE=NodePort/ClusterIP, or CILIUM_L2_ENABLED=true"
+      fi
+    fi
+  fi
+  ensure_floci
+  [ "$DRY" = 1 ] && return 0
+  local addr
+  addr="$(kubectl -n "$FLOCI_NAMESPACE" get svc -l app.kubernetes.io/name=floci \
+    -o jsonpath='{.items[0].status.loadBalancer.ingress[0].ip}' 2>/dev/null)"
+  log "Floci is up: $FLOCI_URL${addr:+ (LoadBalancer $addr)}"
+  # Nothing to export for Terraform: phase 45 rendered the address into the example root
+  # (terraform.tfvars for the provider, backend_s3.tf for its own state). The export below is
+  # only for the aws CLI and other SDK clients, which have no rendered file to read.
+  local root="$FLOCI_BACKEND_TF_FILE"
+  case "$root" in /*) ;; *) root="$REPO_DIR/$root" ;; esac
+  printf '   Terraform/OpenTofu: cd %s && terraform init && terraform plan\n' "$(dirname "$root")"
+  printf '   (rendered: %s for var.floci_endpoint, %s for its state: bucket %s, table %s)\n' \
+    "$FLOCI_TFVARS_FILE" "$FLOCI_BACKEND_TF_FILE" "$FLOCI_TF_STATE_BUCKET" "$FLOCI_TF_LOCK_TABLE"
+  printf '   aws CLI / SDKs:     export AWS_ENDPOINT_URL=%s\n' "$FLOCI_URL"
 }
 
 p50_project() {
@@ -1200,7 +1475,7 @@ p60_secrets() {
   fi
   [ "$DRY" = 1 ] && return 0
 
-  local pid dt username token
+  local pid dt username token ns
   kubectl create namespace "$FLUX_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
   kubectl create namespace "$APP_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
   kubectl -n "$FLUX_NAMESPACE" get secret sops-age >/dev/null 2>&1 \
@@ -1221,18 +1496,27 @@ p60_secrets() {
     log "  created flux-git-auth secret"
   fi
 
-  if ! kubectl -n "$APP_NAMESPACE" get secret "$IMAGE_PULL_SECRET_NAME" >/dev/null 2>&1; then
+  if ! kubectl -n "$APP_NAMESPACE" get secret "$IMAGE_PULL_SECRET_NAME" >/dev/null 2>&1 \
+    || ! kubectl -n "$GITLAB_NAMESPACE" get secret "$IMAGE_PULL_SECRET_NAME" >/dev/null 2>&1; then
     [ -n "$ADMIN_PAT" ] || mkpat
     dt="$(api POST "/projects/$pid/deploy_tokens" -d "name=$REGISTRY_DEPLOY_TOKEN_NAME&scopes[]=read_registry")"
     username="$(jq -r '.username // empty' <<<"$dt")"
     token="$(jq -r '.token // empty' <<<"$dt")"
     [ -n "$username" ] && [ -n "$token" ] || die "registry deploy token create failed"
-    kubectl -n "$APP_NAMESPACE" create secret docker-registry "$IMAGE_PULL_SECRET_NAME" \
-      --docker-server="$REGISTRY_HOST" \
-      --docker-username="$username" \
-      --docker-password="$token" \
-      --dry-run=client -o yaml | kubectl apply -f -
-    log "  created $IMAGE_PULL_SECRET_NAME secret in $APP_NAMESPACE"
+    # Two namespaces need the same registry credentials, for different readers:
+    # $APP_NAMESPACE runs the deployed app image, and $GITLAB_NAMESPACE is where
+    # the kubernetes executor starts job pods, which is the only place the
+    # runner's image_pull_secrets= can resolve.
+    for ns in "$APP_NAMESPACE" "$GITLAB_NAMESPACE"; do
+      kubectl get namespace "$ns" >/dev/null 2>&1 \
+        || kubectl create namespace "$ns" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+      kubectl -n "$ns" create secret docker-registry "$IMAGE_PULL_SECRET_NAME" \
+        --docker-server="$REGISTRY_HOST" \
+        --docker-username="$username" \
+        --docker-password="$token" \
+        --dry-run=client -o yaml | kubectl apply -f -
+    done
+    log "  created $IMAGE_PULL_SECRET_NAME secret in $APP_NAMESPACE and $GITLAB_NAMESPACE"
   fi
 }
 
@@ -1355,6 +1639,18 @@ p90_verify() {
     kubectl -n "$FLUX_NAMESPACE" get deployment source-controller kustomize-controller || true
   fi
   kubectl -n "$APP_NAMESPACE" get secret "$IMAGE_PULL_SECRET_NAME" || true
+  # The kubernetes executor reads image_pull_secrets from its own namespace, so
+  # a missing copy here means job pods pull $REGISTRY_HOST anonymously and fail.
+  kubectl -n "$GITLAB_NAMESPACE" get secret "$IMAGE_PULL_SECRET_NAME" \
+    || log "  WARN: no $IMAGE_PULL_SECRET_NAME in $GITLAB_NAMESPACE: image-building jobs cannot pull from $REGISTRY_HOST"
+  if [ "$FLOCI_ENABLED" = "true" ]; then
+    log "  Floci: $FLOCI_URL"
+    kubectl -n "$FLOCI_NAMESPACE" get svc -l app.kubernetes.io/name=floci -o wide 2>/dev/null || true
+    # Asked from here, so it proves both halves at once: the zone name resolves and the
+    # LoadBalancer address answers. The chart's own liveness probe uses the same path.
+    curl --noproxy '*' -fsS --max-time 10 -o /dev/null "${FLOCI_URL}/_floci/health" \
+      || warn "Floci did not answer ${FLOCI_URL}/_floci/health: is the A record published? kubectl -n $FLOCI_NAMESPACE get events; kubectl -n $FLOCI_NAMESPACE logs -l app.kubernetes.io/name=floci"
+  fi
   log "  GitLab: $GITLAB_URL"
   log "  Registry: $REGISTRY_URL"
   log "  Project: ${GITLAB_URL}/${PROJECT_NAMESPACE}/${PROJECT_NAME}"
@@ -1365,7 +1661,7 @@ p90_verify() {
 # GitLab is unreachable), no `helm --wait`, and each command is bounded by
 # `timeout` so the teardown can never hang.
 uninstall_cluster() {
-  log "uninstall: cluster (Flux, GitLab, external deps, local-dns, secrets)"
+  log "uninstall: cluster (Flux, GitLab, external deps, local-dns, Floci, secrets)"
   # Flux controllers + their namespace + any reconciled GitOps objects.
   run_cmd "timeout 60 kubectl delete namespace '$FLUX_NAMESPACE' --ignore-not-found --wait=false || true"
   # GitLab chart (webservice, shell, registry, runner, Envoy gateway, ...).
@@ -1387,6 +1683,10 @@ uninstall_cluster() {
   # ExternalDNS + the whole local-dns stack (etcd, CoreDNS and their PVCs).
   run_cmd "timeout 60 helm -n '$DNS_NAMESPACE' uninstall external-dns 2>/dev/null || true"
   run_cmd "timeout 60 kubectl delete namespace '$DNS_NAMESPACE' --ignore-not-found --wait=false || true"
+  # Floci (phase 45): own release, own namespace, and its Lambda execution-environment
+  # pods and PVC go with the namespace.
+  run_cmd "timeout 60 helm -n '$FLOCI_NAMESPACE' uninstall '$FLOCI_RELEASE' 2>/dev/null || true"
+  run_cmd "timeout 60 kubectl delete namespace '$FLOCI_NAMESPACE' --ignore-not-found --wait=false || true"
   # Namespaces left behind by the charts (removes remaining PVCs/secrets).
   run_cmd "timeout 60 kubectl delete namespace '$GITLAB_NAMESPACE' --ignore-not-found --wait=false || true"
   # Image pull secret lives in the shared default namespace: remove just the secret.
@@ -1484,6 +1784,7 @@ for phase in "${PHASES[@]}"; do
     20:*) p20_local_dns ;;
     30:*) p30_external_deps ;;
     40:*) p40_gitlab ;;
+    45:*) p45_floci ;;
     50:*) p50_project ;;
     60:*) p60_secrets ;;
     70:*) p70_flux ;;

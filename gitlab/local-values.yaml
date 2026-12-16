@@ -97,4 +97,16 @@ gitlab-runner:
         [runners.kubernetes]
           namespace = "{{ default .Release.Namespace .Values.runners.jobNamespace }}"
           image = "alpine:3.21"
-          privileged = false
+          # A `services: [docker:dind]` job only starts when the job pod is
+          # privileged (the dind daemon needs a writable /proc), so the default
+          # stays false and only pipelines that build images flip it.
+          privileged = ${GITLAB_RUNNER_PRIVILEGED}
+          # image_pull_secrets resolves in the namespace the JOB POD runs in -
+          # this release's namespace, not the app namespace - so a job pulling
+          # $CI_REGISTRY_IMAGE back out of $REGISTRY_HOST stays ImagePullBackOff
+          # unless phase 60 mirrors the secret here too.
+          image_pull_secrets = "${IMAGE_PULL_SECRET_NAME}"
+          # Requests so concurrent builds cannot be packed on top of GitLab's
+          # own pods; no limits, a big build should be able to burst.
+          cpu_request = "250m"
+          memory_request = "1Gi"

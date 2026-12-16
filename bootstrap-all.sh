@@ -153,3 +153,8 @@ log "  GitLab:  http://${GITLAB_HOST}"
 log "  Registry: http://${REGISTRY_HOST}"
 log "  Project: ${PROJECT_NAMESPACE}/${PROJECT_NAME}"
 log "  Flux:    installed; add GitRepository/Kustomization for a demo app"
+if [ "${FLOCI_ENABLED:-false}" = true ]; then
+  # Terraform needs no export (phase 45 rendered this URL into examples/terraform-aws/);
+  # use it for the aws CLI and other SDK clients: AWS_ENDPOINT_URL=<it>
+  log "  Floci:   ${FLOCI_URL:-http://floci.${LOCAL_DOMAIN}:4566}  (examples/terraform-aws/)"
+fi

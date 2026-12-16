@@ -1,0 +1,19 @@
+# Rendered by bootstrap.sh phase 45 from floci/terraform.tfvars.tmpl. Phase 45 overwrites
+# this file as long as the first line above is intact; edit that line away (or set
+# FLOCI_TFVARS_FILE) and the phase leaves your file alone.
+#
+# Terraform loads terraform.tfvars automatically, so `terraform plan` in this directory
+# needs no environment variables at all - and cannot quietly end up talking to a real
+# account. Overriding it on purpose, highest precedence first:
+#
+#   terraform plan -var floci_endpoint=http://localhost:4566   # with kubectl port-forward
+#   TF_VAR_floci_endpoint=http://localhost:4566 terraform plan
+#
+# Note that exporting AWS_ENDPOINT_URL does NOT redirect this configuration: the provider's
+# `endpoints` block in versions.tf is explicit configuration, and explicit configuration
+# wins over the environment. That is deliberate - a stray export in a shell that also
+# talks to AWS must not move these calls to another endpoint.
+
+floci_endpoint = "${FLOCI_URL}"
+aws_region     = "${FLOCI_DEFAULT_REGION}"
+aws_account_id = "${FLOCI_DEFAULT_ACCOUNT_ID}"

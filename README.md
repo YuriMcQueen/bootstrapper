@@ -8,6 +8,8 @@ This repository provisions a disposable local interview/demo infrastructure:
 - `registry.example.internal` GitLab built-in container registry
 - GitLab project/group and CI push token
 - Flux controllers, SOPS age secret, Flux Git auth, registry pull secret
+- optional Floci (`FLOCI_ENABLED=true`): one endpoint that emulates the AWS API, so
+  Terraform/OpenTofu plans and applies against the cluster instead of a cloud account
 
 This repo is intentionally infra-only. It does not include or deploy a demo app.
 
@@ -22,6 +24,8 @@ This repo is intentionally infra-only. It does not include or deploy a demo app.
   cilium/                   # Cilium helm values template (CNI + Gateway API)
   dns/                      # local zone: etcd, CoreDNS, ExternalDNS values
   gitlab/                   # GitLab Helm values template
+  floci/                    # Floci helm values template (AWS endpoint, phase 45)
+  examples/terraform-aws/   # AWS provider configured for Floci, state in Floci too
   scripts/                  # k3s/Cilium install, host IP, host resolver, CoreDNS forward, Gateway CRDs
                             # check/pin/fix-node-ip.sh + list-node-candidate-profiles.sh: node identity
 ```
@@ -170,11 +174,70 @@ chart pins `escapedSlashesAction: KeepUnchanged` anyway.
 | 20 | `local-dns` | Installs etcd + CoreDNS + ExternalDNS in `local-dns`, points k3s CoreDNS and the host resolver at that zone |
 | 30 | `external-deps` | Clones the pinned GitLab chart cache and prepares GitLab external dependency values |
 | 40 | `gitlab` | Installs/upgrades GitLab using the GitLab chart and local values |
+| 45 | `floci` | Optional (`FLOCI_ENABLED=true`): installs the Floci AWS endpoint from its pinned chart checkout, waits for it and creates the Terraform state bucket and lock table |
 | 50 | `project` | Ensures the GitLab project/group exists and creates `GIT_PUSH_TOKEN` |
-| 60 | `secrets` | Ensures age key, `sops-age`, Flux Git auth, and registry pull secret |
+| 60 | `secrets` | Ensures age key, `sops-age`, Flux Git auth, and the registry pull secret in both the app namespace and the runner's job namespace |
 | 70 | `flux` | Installs Flux `source-controller` and `kustomize-controller` |
 | 80 | `push-infra` | Optional only. Pushes this infra repo when `PUSH_INFRA_REPO=true` |
-| 90 | `verify` | Checks DNS, GitLab readiness, runner, Flux controllers, and pull secret |
+| 90 | `verify` | Checks DNS, GitLab readiness, runner, Flux controllers, pull secret, and the Floci health endpoint when enabled |
+
+## Floci: a local AWS for Terraform (optional, phase 45)
+
+[Floci](https://floci.io) emulates the AWS API on one port. With `FLOCI_ENABLED=true`,
+phase 45 installs it as its own Helm release in its own namespace, so an AWS provider
+configuration plans and applies against your cluster instead of a cloud account: the same
+`hashicorp/aws` provider, the same HCL, `terraform destroy` at the end.
+
+`examples/terraform-aws/` is a working configuration of that provider, with the reasons for
+every line in its comments and its own README (state in Floci included).
+
+```bash
+# config.env
+FLOCI_ENABLED=true
+```
+
+```bash
+sudo ./bootstrap.sh --phase=45              # just this phase
+sudo ./bootstrap-all.sh --yes --from=45     # or the driver: root config, then 45..90
+cd examples/terraform-aws && terraform init && terraform plan
+```
+
+Nothing to export: the phase writes the example's address into two files it renders itself
+(`terraform.tfvars` for the provider, `backend_s3.tf` for its own state), and prints
+`FLOCI_URL` for use with the AWS CLI.
+
+What the phase wires up, and why:
+
+- **Reachability**: a `LoadBalancer` Service, so Cilium allocates an address from the L2
+  pool of phase 15 and ExternalDNS points `floci.<LOCAL_DOMAIN>` at it. The name is what
+  clients use, so the address can change without touching your Terraform configuration.
+  Without an L2 pool the phase stops with the two alternatives (`FLOCI_LB_IP=$NODE_IP` for
+  k3s ServiceLB, or `FLOCI_SERVICE_TYPE=NodePort`) rather than waiting for an address that
+  never arrives.
+- **`floci.baseUrl` = that same URL**: Floci writes its base URL into its own responses
+  (SQS `QueueUrl`, presigned S3 URLs), and the chart default is the in-cluster Service
+  address, which a client on your workstation cannot reach.
+- **Durability**: `/app/data` on a PVC with `FLOCI_STORAGE_MODE=hybrid`, so a stack applied
+  an hour ago is still there after a reboot, and `terraform plan` stays empty.
+- **Lambda** runs execution environments as pods (`rbac` is namespaced, least privilege),
+  because there is no Docker daemon in this cluster.
+- **Terraform's own state**: `terraform init` does not create its S3 bucket or its DynamoDB
+  lock table, so phase 45 creates `tfstate` and `tflock` inside Floci (`FLOCI_SEED_TF_BACKEND`)
+  and renders the example's `backend_s3.tf` with your address in it, because a backend block
+  cannot reference variables. It renders `terraform.tfvars` too: the provider's `endpoints`
+  block is explicit configuration and outranks `AWS_ENDPOINT_URL`, so an export alone would
+  leave the calls on the fallback address.
+- The chart ships a smoke test: `helm -n floci test floci` creates a bucket, round-trips an
+  object and asserts the `QueueUrl` matches the base URL above.
+
+The chart is not published as an OCI chart or chart repo, so phase 45 clones the pinned
+`FLOCI_CHART_REF` tag of the project into `.bootstrap-cache/floci-charts` and installs
+`charts/floci` from it, the same way phase 30 uses the vendored scripts of the GitLab chart
+cache. That tag also selects the image tag: the chart's own `appVersion` lags releases.
+
+Only AWS is provisioned. Floci also ships `floci-az`, `floci-gcp` and `floci-oci` for the
+other clouds, each a separate release with its own port and address - copy the phase and
+the values template if you need one.
 
 ## Host DNS behavior
 
@@ -280,9 +343,9 @@ If host config does not match current `config.env`, `bootstrap-all.sh` will ask 
 
 `--uninstall` removes the in-cluster workloads (Flux, GitLab + its CloudNativePG/
 Valkey/Garage dependencies, ExternalDNS, the local-dns etcd/CoreDNS stack and their
-PVCs, the image-pull secret, and the Cilium release when `K3S_CNI=cilium`), then
-reverts the host config (resolver drop-in, `/etc/hosts` zone records, root marker)
-when run with root. Every step is bounded
+PVCs, Floci and its namespace when enabled, the image-pull secret, and the Cilium
+release when `K3S_CNI=cilium`), then reverts the host config (resolver drop-in,
+`/etc/hosts` zone records, root marker) when run with root. Every step is bounded
 by `timeout` and never waits (`flux uninstall` and `helm --wait` are deliberately
 avoided because they hang once GitLab is unreachable); namespaces stuck in
 `Terminating` get their stale Flux/CloudNativePG finalizers stripped. Run it as
@@ -359,10 +422,13 @@ http://gitlab.example.internal/mycoolcompany/int-example
 This repo does not deploy an app. To add one later:
 
 1. Add application source and `Dockerfile`.
-2. Add `.gitlab-ci.yml` that builds/pushes to `$CI_REGISTRY_IMAGE`.
+2. Add `.gitlab-ci.yml` that builds/pushes to `$CI_REGISTRY_IMAGE`. A job that
+   builds with `services: [docker:dind]` needs `GITLAB_RUNNER_PRIVILEGED=true`
+   (the dind daemon cannot start in an unprivileged job pod).
 3. Use `GIT_PUSH_TOKEN` in CI to update Flux manifests.
 4. Add Flux `GitRepository` and `Kustomization` pointing at the app repo.
-5. Deploy the app image with image pull secret `example-registry-pull`.
+5. Deploy the app image with image pull secret `example-registry-pull` (phase 60
+   creates it in the app namespace and in the runner's job namespace).
 
 For a full interview demo, keep app code and pipeline in a separate repo or a different GitLab project from this infra repo.
 
