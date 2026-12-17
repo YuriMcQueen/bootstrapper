@@ -1,0 +1,43 @@
+# Rendered by bootstrap.sh (phase 70) into .bootstrap-values/gotk-sync.yaml and
+# applied there. The gitops repository carries the same content at
+# clusters/dev/flux-system/gotk-sync.yaml: this is the object the sync cannot
+# create for itself, so the bootstrapper owns the first copy and git owns the
+# reviewed one. Running phase 70 again is idempotent, and a diff between the two
+# files is the drift report.
+#
+# Placeholders are substituted by render_template, which is why this is not
+# literal YAML in the repository.
+---
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: GitRepository
+metadata:
+  name: flux-system
+  namespace: ${FLUX_NAMESPACE}
+spec:
+  interval: 1m
+  url: ${GITOPS_REPO_URL}
+  ref:
+    branch: ${GIT_BRANCH}
+  # Project access token, write_repository at Maintainer: image-automation-controller
+  # commits tag bumps through this Secret, and `main` is protected. The internal CA
+  # travels inside the same Secret under `ca.crt` - a GitRepository has no
+  # certSecretRef, and adding one fails with `strict decoding error: unknown field
+  # "spec.certSecretRef"`. Without that CA the clone fails on x509 and this source
+  # never reports Ready.
+  secretRef:
+    name: ${GITLAB_AUTH_SECRET}
+---
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: flux-system
+  namespace: ${FLUX_NAMESPACE}
+spec:
+  interval: 10m
+  retryInterval: 2m
+  timeout: 5m
+  path: ${GITOPS_PATH}
+  prune: true
+  sourceRef:
+    kind: GitRepository
+    name: flux-system

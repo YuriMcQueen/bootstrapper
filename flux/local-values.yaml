@@ -1,0 +1,43 @@
+# Flux controllers, installed with:
+#   helm upgrade --install flux oci://ghcr.io/fluxcd-community/charts/flux2 \
+#     --version <FLUX_CHART_VERSION> -n flux-system -f flux/local-values.yaml
+#
+# Why the chart and not `flux install`: the controllers become one release with
+# one values file, so a change is a reviewable diff instead of a CLI invocation,
+# and the CRDs are templates in the chart rather than a `crds/` directory that
+# helm installs once and never updates - which is what lets a version bump move
+# the schemas too.
+#
+# Why not `flux bootstrap`: it installs with CLI manifests, and it writes its
+# token into the git repository. It also cannot be told to trust a private CA,
+# and every source here is an https GitLab whose certificate no public bundle
+# covers. The sync objects are therefore written by hand (see flux/gotk-sync.yaml).
+#
+# Chart index note: https://fluxcd-community.github.io/flux-charts/index.yaml is
+# 404. The charts are published as OCI artifacts, hence the oci:// URL; a plain
+# `helm repo add` of that URL fails with a confusing "no index".
+
+# The five controllers the deploy path needs. `flux check` and `flux reconcile`
+# come from the CLI on the operator's laptop, not from a pod in this cluster.
+notificationController:
+  # No Alert/Provider objects exist, so this controller would only watch nothing
+  # and hold a ServiceAccount with cluster-wide get/list.
+  create: false
+
+sourceWatcher:
+  # Optimization for large fleets: it mirrors artifacts so controllers do not
+  # poll each other. At two controllers it is one more pod and one more failure.
+  create: false
+
+# Every controller watches every namespace, which is what allows the GitRepository
+# and the ImageRepository to live in flux-system while the HelmRelease lives in
+# the app namespace. Turning this off would force one namespace per app tree.
+watchAllNamespaces: true
+
+logLevel: info
+
+# No multi-tenancy lockdown: this cluster's Flux is the cluster's own, and the
+# lockdown's whole point is to stop tenants writing Kustomizations that read
+# secrets they do not own.
+multitenancy:
+  enabled: false

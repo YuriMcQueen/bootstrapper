@@ -1,0 +1,24 @@
+# One leaf certificate for one service, created in the namespace that owns the Gateway serving
+# it. Applied by bootstrap.sh (edge_tls_ensure_certificate), once per exposed service.
+#
+# Why per namespace and not one shared Secret: a Gateway may only reference a Secret in its own
+# namespace - a cross-namespace certificateRef needs a ReferenceGrant, which nothing here
+# creates. So each service gets its own leaf from the same ClusterIssuer: one CA to import into
+# the trust stores (tls/20-ca-certificate.yaml), one private key per service, and each of those
+# keys still rotates under EDGE_TLS_CERT_DURATION.
+#
+# dnsNames is a single flow sequence because the SAN list is not the same for every service:
+# GitLab needs gitlab.<zone> and registry.<zone>, the console needs floci-ui.<zone>.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: ${EDGE_SVC_CERT_NAME}
+spec:
+  secretName: ${EDGE_SVC_CERT_SECRET}
+  issuerRef:
+    kind: ClusterIssuer
+    name: ${EDGE_TLS_ISSUER}
+  commonName: ${EDGE_SVC_CERT_COMMON_NAME}
+  dnsNames: ${EDGE_SVC_CERT_DNS_NAMES}
+  duration: ${EDGE_TLS_CERT_DURATION}
+  renewBefore: ${EDGE_TLS_CERT_RENEW_BEFORE}
