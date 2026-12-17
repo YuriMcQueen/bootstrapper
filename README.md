@@ -367,6 +367,30 @@ Expect:
 
 Set `EXTERNALDNS_ENABLED=false` to install only the static records.
 
+### Browsers do not use that resolver
+
+`curl`, `dig` and `getent` ask systemd-resolved, which routes `~example.internal` to the
+cluster, so they resolve every host in the zone. Chromium does not ask it at all: its built-in
+resolver ignores the stub listener that `/etc/resolv.conf` points at and the route-only domain,
+queries the link's own nameservers instead, and by default upgrades those to a public
+DNS-over-HTTPS provider - which answers NXDOMAIN for a zone that exists only on this LAN,
+because the root zone has no such TLD (asking Cloudflare or Google over DoH returns it).
+Firefox with "DNS over HTTPS: Increased/Max protection" behaves the same way. The result is a DNS
+error in the browser for a name that `resolvectl query` and `curl` both handle; checking
+`resolvectl query <host>` next to `dig <host> @1.1.1.1` is what separates the two paths.
+
+The hosts file is read by both, so the bootstrap pins the infrastructure names there as well as
+publishing them through ExternalDNS: `gitlab` and `registry` (containerd has to resolve the
+registry before the in-cluster DNS exists) and, from phase 45, `floci` and `floci-ui`. Rerunning
+phase 20 or 45 rewrites that block from the addresses the cluster reports, so an address that
+moved does not stay pinned at its old value.
+
+A second machine on the LAN has the same problem and no hosts file to fix it with. Either turn
+off its secure-DNS setting for good, or run a local forwarder that can carry a port
+(`dnsmasq --server=/example.internal/192.168.100.5#31053`, or `socat UDP4-RecvFROM:53` to
+`NODE_IP:31053`): a route-only domain in systemd-resolved and `/etc/resolver/<zone>` on macOS can
+name a server but never a port, which is why the zone's resolver sits on a NodePort.
+
 After phase 10, the host command bundle is generated at:
 
 ```bash

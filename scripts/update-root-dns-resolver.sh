@@ -19,9 +19,14 @@ DNS_IP="${DNS_IP:-}"
 DNS_PORT="${DNS_PORT:-53}"
 NODE_IP="${NODE_IP:-}"
 HOSTS="${HOSTS:-}"
+# Names whose address is NOT the edge address, as "ip=name" pairs. The Floci hosts each get
+# their own address from the same Cilium pool, so they cannot share NODE_IP with gitlab and
+# registry. Names listed here are stripped along with the rest of the zone before the block is
+# rewritten, so a rerun cannot leave a stale address behind.
+RECORDS="${RECORDS:-}"
 
 if [ -z "$DNS_IP" ]; then
-  printf 'usage: ZONE=<zone> DNS_IP=<coredns-ip> [DNS_PORT=<port>] [NODE_IP=<node-ip>] [HOSTS="host1 host2"] %s\n' "$0" >&2
+  printf 'usage: ZONE=<zone> DNS_IP=<coredns-ip> [DNS_PORT=<port>] [NODE_IP=<node-ip>] [HOSTS="host1 host2"] [RECORDS="ip=name ..."] %s\n' "$0" >&2
   exit 2
 fi
 
@@ -81,15 +86,26 @@ if [ -f /etc/hosts ]; then
   rm -f "$hosts_tmp"
 fi
 
-if [ -n "$HOSTS" ] && [ -n "$NODE_IP" ]; then
+if [ -n "$HOSTS$RECORDS" ]; then
   {
     printf '# BEGIN %s static records\n' "$ZONE"
     for host in $HOSTS; do
-      printf '%s %s\n' "$NODE_IP" "$host"
+      # Without NODE_IP there is no address to give these names, so they are left to DNS
+      # rather than written as a record pointing at an empty field.
+      if [ -n "$NODE_IP" ]; then
+        printf '%s %s\n' "$NODE_IP" "$host"
+      fi
+    done
+    for pair in $RECORDS; do
+      ip="${pair%%=*}"
+      name="${pair#*=}"
+      if [ -n "$ip" ] && [ -n "$name" ] && [ "$ip" != "$name" ]; then
+        printf '%s %s\n' "$ip" "$name"
+      fi
     done
     printf '# END %s static records\n' "$ZONE"
   } >> /etc/hosts
-  getent hosts ${HOSTS%% *} || true
+  getent hosts ${HOSTS%% *} 2>/dev/null || true
 else
   printf 'zone %s routed to %s:%s\n' "$ZONE" "$DNS_IP" "$DNS_PORT"
 fi

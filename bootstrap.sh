@@ -49,6 +49,15 @@ run_cmd() {
 
 need() { command -v "$1" >/dev/null 2>&1 || die "missing dependency: $1"; }
 
+# `helm repo add` on a name that already exists is an error, not a no-op:
+#   Error: repository name (gitlab) already exists, please specify a different name
+# and a trailing slash in the URL counts as a different repo, which is exactly what a host that
+# followed GitLab's own install docs (`helm repo add gitlab https://charts.gitlab.io/`) has. The
+# phases below are meant to be rerunnable, so they add through this instead.
+helm_repo_add() {
+  run_cmd "helm repo add '$1' '$2' --force-update"
+}
+
 write_if_not_dry() {
   local file="$1"
   if [ "$DRY" = 1 ]; then
@@ -71,7 +80,7 @@ DNS_NAMESPACE="${DNS_NAMESPACE:-local-dns}"
 DNS_NODE_PORT="${DNS_NODE_PORT:-31053}"
 GITLAB_NAMESPACE="${GITLAB_NAMESPACE:-gitlab}"
 GITLAB_CHART="${GITLAB_CHART:-gitlab/gitlab}"
-GITLAB_CHART_VERSION="${GITLAB_CHART_VERSION:-10.6.4}"
+GITLAB_CHART_VERSION="${GITLAB_CHART_VERSION:-10.6.5}"
 GITLAB_CHART_REF="${GITLAB_CHART_REF:-v${GITLAB_CHART_VERSION}}"
 GITLAB_CHART_REPO="${GITLAB_CHART_REPO:-https://gitlab.com/gitlab-org/charts/gitlab.git}"
 GITLAB_CHART_CACHE_DIR="${GITLAB_CHART_CACHE_DIR:-.bootstrap-cache/gitlab-charts}"
@@ -87,9 +96,14 @@ GITLAB_HELM_GIT_PLUGIN_URL="${GITLAB_HELM_GIT_PLUGIN_URL:-https://github.com/asl
 GITLAB_SSH_PORT="${GITLAB_SSH_PORT:-2222}"
 GITLAB_RUNNER_INSTALL="${GITLAB_RUNNER_INSTALL:-true}"
 GITLAB_RUNNER_CONCURRENT="${GITLAB_RUNNER_CONCURRENT:-2}"
-# Only jobs that build images (`services: [docker:dind]`) need a privileged pod,
-# so the default keeps the cluster closed until a pipeline actually asks for it.
-GITLAB_RUNNER_PRIVILEGED="${GITLAB_RUNNER_PRIVILEGED:-false}"
+# `privileged = true` is what lets a pipeline run `docker build`: the Kubernetes
+# executor then starts `services: [docker:dind]`, whose daemon needs a writable
+# /proc. The alternative is a daemonless builder (kaniko), which cannot read the
+# registry's CA from the daemon's trust store and needs its own plumbing, so the
+# default builds with Docker. Set false to close the cluster again: a privileged
+# job pod can reach the node's kernel, so treat everything it checks out as code
+# that runs on this machine (single-user lab cluster, no multi-tenant projects).
+GITLAB_RUNNER_PRIVILEGED="${GITLAB_RUNNER_PRIVILEGED:-true}"
 EXTERNAL_DNS_CHART_VERSION="${EXTERNAL_DNS_CHART_VERSION:-1.20.0}"
 
 # k3s install / detection (phase 10). K3S_INSTALL=false only detects, never installs.
@@ -127,8 +141,39 @@ fi
 LOCAL_DOMAIN="${LOCAL_DOMAIN#gitlab.}"
 GITLAB_HOST="${GITLAB_HOST:-gitlab.${LOCAL_DOMAIN}}"
 REGISTRY_HOST="${REGISTRY_HOST:-registry.${LOCAL_DOMAIN}}"
-GITLAB_URL="${GITLAB_URL:-http://${GITLAB_HOST}}"
-REGISTRY_URL="${REGISTRY_URL:-http://${REGISTRY_HOST}}"
+# --- https for GitLab and the integrated registry (phase 40) ---------------------------------
+# The certificate comes from phase 25's CA, the listener from the GitLab chart's own Gateway API
+# values (it owns that Gateway, so anything added beside it with kubectl is one helm upgrade away
+# from being deleted). auto means https when the edge ClusterIssuer is really there to sign the
+# leaf and plain http otherwise, so a machine that never ran phase 25 still gets a working install.
+GITLAB_TLS="${GITLAB_TLS:-auto}"
+# 301 from http://gitlab.<zone> to https:// once TLS is on, so an old bookmark or a runner that has
+# not been handed the CA is still served - by being pointed at the encrypted port.
+GITLAB_HTTP_REDIRECT="${GITLAB_HTTP_REDIRECT:-true}"
+# The leaf and the Secret it lands in, both in the GitLab release's namespace: a Gateway may only
+# reference a Secret of its own namespace (see tls/50-service-certificate.yaml).
+GITLAB_TLS_SECRET="${GITLAB_TLS_SECRET:-edge-wildcard-tls}"
+GITLAB_TLS_CERTIFICATE="${GITLAB_TLS_CERTIFICATE:-edge-tls}"
+# The Gateway the chart manages: `<release>-gw`, and this release is called gitlab. Phase 40 reads
+# it back to learn which scheme the install actually serves.
+GITLAB_GATEWAY_NAME="${GITLAB_GATEWAY_NAME:-gitlab-gw}"
+# Secret holding the CA for the Runner. Its key must be named after the GitLab host, which is why
+# the bootstrap builds it instead of asking for it (see gitlab/local-values.yaml). The *_NAME one
+# is the configured name and stays put; GITLAB_RUNNER_CA_SECRET is what the chart gets, empty
+# while GitLab serves plain http, so the two must not be collapsed into one variable.
+GITLAB_RUNNER_CA_SECRET_NAME="${GITLAB_RUNNER_CA_SECRET_NAME:-${GITLAB_RUNNER_CA_SECRET:-edge-gitlab-ca}}"
+GITLAB_RUNNER_CA_SECRET="$GITLAB_RUNNER_CA_SECRET_NAME"
+# The scheme GitLab serves is derived from the live Gateway at the start of every phase
+# (gitlab_urls_refresh), so a standalone --phase=90 agrees with whatever phase 40 did. Set
+# GITLAB_URL/REGISTRY_URL yourself only to point the bootstrap at a GitLab that lives elsewhere:
+# then the scheme is yours to get right and nothing here rewrites it.
+GITLAB_SCHEME=http
+GITLAB_URL_FIXED=""
+REGISTRY_URL_FIXED=""
+[ -z "${GITLAB_URL:-}" ] || GITLAB_URL_FIXED=1
+[ -z "${REGISTRY_URL:-}" ] || REGISTRY_URL_FIXED=1
+GITLAB_URL="${GITLAB_URL:-http://$GITLAB_HOST}"
+REGISTRY_URL="${REGISTRY_URL:-http://$REGISTRY_HOST}"
 REGISTRY="${REGISTRY:-$REGISTRY_HOST}"
 GITLAB_ADMIN_USER="${GITLAB_ADMIN_USER:-root}"
 PROJECT_NAMESPACE="${PROJECT_NAMESPACE:-mycoolcompany}"
@@ -138,6 +183,16 @@ CI_PUSH_TOKEN_NAME="${CI_PUSH_TOKEN_NAME:-example-ci}"
 DEPLOY_TOKEN_NAME="${DEPLOY_TOKEN_NAME:-flux-sync}"
 REGISTRY_DEPLOY_TOKEN_NAME="${REGISTRY_DEPLOY_TOKEN_NAME:-example-registry-read}"
 IMAGE_PULL_SECRET_NAME="${IMAGE_PULL_SECRET_NAME:-example-registry-pull}"
+# Space-separated namespaces that get a copy of it. Secrets do not cross namespace
+# boundaries, so every namespace that pulls a registry image needs its own: the two
+# defaults are this script's own (the demo app and the runner's job pods).
+#
+# Only list namespaces whose images come from THIS bootstrapper's project: the copy
+# carries that project's read_registry token, and GitLab scopes a deploy token to its
+# own project. A namespace pulling an image built by another project (a demo app in
+# its own repository, say) needs a token of that project instead - the symptom of the
+# mismatch is ImagePullBackOff with `authentication required`, not a missing Secret.
+IMAGE_PULL_SECRET_NAMESPACES="${IMAGE_PULL_SECRET_NAMESPACES:-}"
 FLUX_NAMESPACE="${FLUX_NAMESPACE:-flux-system}"
 APP_NAMESPACE="${APP_NAMESPACE:-default}"
 HOST_HELPER_IMAGE="${HOST_HELPER_IMAGE:-busybox:1.37}"
@@ -149,6 +204,28 @@ ETCD_IMAGE="${ETCD_IMAGE:-quay.io/coreos/etcd:v3.5.15}"
 ETCD_STORAGE_SIZE="${ETCD_STORAGE_SIZE:-1Gi}"
 FLUX_INSTALL="${FLUX_INSTALL:-true}"
 PUSH_INFRA_REPO="${PUSH_INFRA_REPO:-false}"
+# Flux comes from the upstream chart, not `flux install`/`flux bootstrap` - see
+# flux/local-values.yaml for why. The chart is an OCI artifact: the plain helm
+# repository index at fluxcd-community.github.io/flux-charts is 404, so a
+# `helm repo add` of it fails with a misleading "repository not found".
+FLUX_CHART="${FLUX_CHART:-oci://ghcr.io/fluxcd-community/charts/flux2}"
+# Chart 2.20.0 is Flux 2.10.0. The tag is the chart's, not the controllers'.
+FLUX_CHART_VERSION="${FLUX_CHART_VERSION:-2.20.0}"
+FLUX_RELEASE_NAME="${FLUX_RELEASE_NAME:-flux}"
+FLUX_VALUES_FILE="${FLUX_VALUES_FILE:-flux/local-values.yaml}"
+# The GitOps repository: the only place the deployed image tag is decided, and
+# the only thing in git that Flux writes to.
+GITOPS_PROJECT_NAME="${GITOPS_PROJECT_NAME:-gitops}"
+GITOPS_TOKEN_NAME="${GITOPS_TOKEN_NAME:-flux-gitops}"
+GITOPS_PATH="${GITOPS_PATH:-./clusters/dev}"
+# Defaults to $GITLAB_SCHEME://$GITLAB_HOST, the scheme phase 70 re-derives from
+# the live Gateway, so an https GitLab is never handed an http clone URL.
+GITOPS_REPO_URL="${GITOPS_REPO_URL:-}"
+# Secrets in $FLUX_NAMESPACE that the sync objects reference by name: the write
+# token Flux pushes tag bumps with, and the internal CA it must trust to reach
+# GitLab at all. Names follow the gitops repository's manifests.
+GITLAB_AUTH_SECRET="${GITLAB_AUTH_SECRET:-gitlab-auth}"
+EDGE_CA_SECRET_NAME="${EDGE_CA_SECRET_NAME:-edge-ca}"
 # Flux/SOPS decrypt key. This has to be the *operator's* key file, which is also what
 # their own `sops` reads by default: phases 10-40 require root, so bootstrap usually
 # runs under sudo where $HOME is /root. The plain `$HOME/...` default would then mint a
@@ -264,6 +341,10 @@ FLOCI_CONSOLE_LB_IP="${FLOCI_CONSOLE_LB_IP:-}"
 # Derived by ensure_floci_console(): https only when the console really is behind the TLS
 # Gateway. Settable so phase 90 and the printed hint agree when you front it yourself.
 FLOCI_CONSOLE_SCHEME="${FLOCI_CONSOLE_SCHEME:-http}"
+# Remembered before the default is filled in, so a rerun can re-derive https from the cluster (see
+# floci_console_url_refresh) without overwriting an URL you set on purpose.
+FLOCI_CONSOLE_URL_FIXED=""
+[ -z "${FLOCI_CONSOLE_URL:-}" ] || FLOCI_CONSOLE_URL_FIXED=1
 FLOCI_CONSOLE_URL="${FLOCI_CONSOLE_URL:-$FLOCI_CONSOLE_SCHEME://$FLOCI_CONSOLE_HOST}"
 
 # Cluster access: the cluster/user/context names scripts/install-kubeconfig.sh
@@ -381,6 +462,10 @@ VALUES_DIR="$REPO_DIR/.bootstrap-values"
 CHART_CACHE_DIR="$REPO_DIR/$GITLAB_CHART_CACHE_DIR"
 LOCAL_VALUES_FILE="$VALUES_DIR/gitlab-local-values.yaml"
 EXTERNALDNS_VALUES_FILE="$VALUES_DIR/externaldns-values.yaml"
+# Rendered flux/gotk-sync.yaml: the sync objects phase 70 applies, kept here so
+# `git status` in the bootstrapper stays clean and the operator can read exactly
+# what was applied.
+GITOPS_SYNC_FILE="$VALUES_DIR/gotk-sync.yaml"
 DEP_VALUES_FILE="${GITLAB_DEP_VALUES_FILE:-$GITLAB_CHART_CACHE_DIR/.values/dev-external.values.yaml}"
 case "$DEP_VALUES_FILE" in
   /*) ;;
@@ -477,7 +562,7 @@ render_vars() {
   envsubst "$(printf '$%s ' $vars)"
 }
 
-VALUES_VARS="LOCAL_DOMAIN GITLAB_HOST REGISTRY_HOST NODE_IP GITLAB_LB_IP GITLAB_URL GITLAB_SSH_PORT GITLAB_RUNNER_INSTALL GITLAB_RUNNER_CONCURRENT GITLAB_RUNNER_PRIVILEGED IMAGE_PULL_SECRET_NAME GATEWAY_INSTALL_ENVOY GATEWAY_CONFIGURE_ENVOY GATEWAY_CLASS_NAME GATEWAY_CLASS_ENABLED"
+VALUES_VARS="LOCAL_DOMAIN GITLAB_HOST REGISTRY_HOST NODE_IP GITLAB_LB_IP GITLAB_URL GITLAB_SSH_PORT GITLAB_RUNNER_INSTALL GITLAB_RUNNER_CONCURRENT GITLAB_RUNNER_PRIVILEGED IMAGE_PULL_SECRET_NAME GATEWAY_INSTALL_ENVOY GATEWAY_CONFIGURE_ENVOY GATEWAY_CLASS_NAME GATEWAY_CLASS_ENABLED GITLAB_HOSTS_HTTPS GITLAB_GATEWAY_PROTOCOL GITLAB_TLS_SECRET_NAME GITLAB_HTTP_REDIRECT GITLAB_RUNNER_CA_SECRET"
 
 # floci/values.yaml is a chart-values file, so these are the only names it may use.
 # FLOCI_SERVICE_ANNOTATIONS is not a config key: ensure_floci() builds the YAML block
@@ -494,7 +579,7 @@ export $DNS_VARS $VALUES_VARS $FLOCI_VARS
 
 # tls/*.yaml (phase 25): the CA bootstrap. The manifests are static apart from the namespace, the
 # CA's subject, its validity and the zone the wildcard is cut for.
-EDGE_TLS_VARS="CERT_MANAGER_NAMESPACE EDGE_TLS_CA_SECRET EDGE_TLS_CA_COMMON_NAME EDGE_TLS_ISSUER EDGE_TLS_CA_DURATION EDGE_TLS_CERT_DURATION EDGE_TLS_CERT_RENEW_BEFORE LOCAL_DOMAIN"
+EDGE_TLS_VARS="CERT_MANAGER_NAMESPACE EDGE_TLS_CA_SECRET EDGE_TLS_CA_COMMON_NAME EDGE_TLS_ISSUER EDGE_TLS_CA_DURATION EDGE_TLS_CERT_DURATION EDGE_TLS_CERT_RENEW_BEFORE LOCAL_DOMAIN EDGE_SVC_CERT_NAME EDGE_SVC_CERT_SECRET EDGE_SVC_CERT_COMMON_NAME EDGE_SVC_CERT_DNS_NAMES"
 
 # floci/console.yaml + floci/console-tls.yaml (phase 45). The two SERVICE_* names are not config
 # keys: ensure_floci_console() derives them from EDGE_TLS_ENABLED (a TLS-routed console is a
@@ -559,7 +644,7 @@ wait_gitlab() {
   fi
   local _
   for _ in $(seq 1 360); do
-    if curl --noproxy '*' --resolve "${GITLAB_HOST}:80:${GITLAB_LB_IP}" -fsS "${GITLAB_URL}/-/readiness" >/dev/null 2>&1; then
+    if edge_curl "${GITLAB_URL}/-/readiness" -fsS >/dev/null 2>&1; then
       log "  GitLab ready"
       return 0
     fi
@@ -579,7 +664,11 @@ toolbox_name() {
 rails_runner() {
   local toolbox
   toolbox="$(toolbox_name)"
-  kubectl -n "$GITLAB_NAMESPACE" exec "deployment/$toolbox" -- env GU="$GITLAB_ADMIN_USER" gitlab-rails runner "$1"
+  # -c names the container: the toolbox pod also runs a `certificates` init
+  # container, and kubectl's "Defaulted container ..." note would otherwise land
+  # in the middle of every phase log that reads from Rails.
+  kubectl -n "$GITLAB_NAMESPACE" exec "deployment/$toolbox" -c toolbox -- \
+    env GU="$GITLAB_ADMIN_USER" gitlab-rails runner "$1"
 }
 
 ADMIN_PAT=""
@@ -601,8 +690,15 @@ mkpat() {
 
 api() {
   local method="$1" path="$2"; shift 2
-  curl --noproxy '*' --resolve "${GITLAB_HOST}:80:${GITLAB_LB_IP}" -sSL -X "$method" \
-    -H "PRIVATE-TOKEN: $ADMIN_PAT" "${GITLAB_URL}/api/v4${path}" "$@"
+  # A request body does not survive a redirect: curl drops it when it follows the
+  # 301 GitLab sends from http, and the API then answers "name is missing, scopes
+  # is missing" about a request that did carry both. So a write against a
+  # plain-http GITLAB_URL is refused where it can be explained, instead of looking
+  # like a malformed payload three calls later.
+  if [ "$method" != GET ] && [ "${GITLAB_URL#http://}" != "$GITLAB_URL" ] && gitlab_tls_serving; then
+    die "GITLAB_URL=$GITLAB_URL is plain http while $GITLAB_HOST serves https, and a $method body would be dropped by the redirect. Remove the GITLAB_URL/REGISTRY_URL pins from config.env and let the phases derive the scheme."
+  fi
+  edge_curl "${GITLAB_URL}/api/v4${path}" -sSL -X "$method" -H "PRIVATE-TOKEN: $ADMIN_PAT" "$@"
 }
 
 root_required() {
@@ -732,6 +828,22 @@ write_root_commands() {
   # A line continuation inside this heredoc has to be written as \\: an unquoted
   # heredoc consumes a single backslash before a newline, which would otherwise
   # collapse the command onto one line in the generated script.
+  #
+  # The extra /etc/hosts records are computed while generating, not while the generated script
+  # runs: the script has to work on a machine whose cluster is not up. An empty string then means
+  # "no extra records", and update-root-dns-resolver.sh keeps whatever the hosts file already has
+  # only for names it is not told about - which is why phase 45 regenerates them itself.
+  local ZONE_HOST_RECORDS
+  ZONE_HOST_RECORDS="$(zone_host_records)"
+  # What the registry mirror should say. The root script may be run before phase 40 exists, when
+  # nothing serves TLS yet, and GITLAB_TLS=auto cannot be answered from the config alone - so this
+  # is the configured intent, and phase 40 corrects it from the live Gateway.
+  local REGISTRY_ENDPOINT_SCHEME=http
+  case "$GITLAB_TLS" in
+    true) REGISTRY_ENDPOINT_SCHEME=https ;;
+    auto) [ "$EDGE_TLS_ENABLED" = true ] && REGISTRY_ENDPOINT_SCHEME=https ;;
+  esac
+
   write_if_not_dry "$ROOT_COMMANDS_FILE" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
@@ -763,39 +875,18 @@ K3S_NO_SUDO=1 DRY=0 \\
 # a resolver address.
 ZONE="\$ZONE" DNS_IP="\${DNS_IP}" DNS_PORT="\${DNS_PORT}" NODE_IP="\${GITLAB_IP}" \\
   HOSTS="${GITLAB_HOST} ${REGISTRY_HOST}" \\
+  RECORDS='${ZONE_HOST_RECORDS}' \\
   bash "${REPO_DIR}/scripts/update-root-dns-resolver.sh"
 
-install -d -m 0755 /etc/rancher/k3s
-if [ -f /etc/rancher/k3s/registries.yaml ]; then
-  cp -a /etc/rancher/k3s/registries.yaml /etc/rancher/k3s/registries.yaml.bak
+# The registry mirror's transport has to match what the registry serves (see the script). This is
+# the pre-cluster pass, so it can only state the configured intent; phase 40 calls the same script
+# again with the scheme the Gateway really has.
+if [ ! -f "${REPO_DIR}/scripts/configure-host-registry.sh" ]; then
+  echo "missing ${REPO_DIR}/scripts/configure-host-registry.sh" >&2
+  exit 1
 fi
-python3 - "\${REGISTRY_HOST}" <<'PY'
-import pathlib
-import sys
-
-host = sys.argv[1]
-path = pathlib.Path("/etc/rancher/k3s/registries.yaml")
-endpoint = f"http://{host}"
-
-try:
-    import yaml
-except ModuleNotFoundError:
-    raise SystemExit("python3-yaml is required to merge /etc/rancher/k3s/registries.yaml")
-
-data = {"mirrors": {}}
-if path.exists():
-    loaded = yaml.safe_load(path.read_text() or "{}") or {}
-    if isinstance(loaded, dict):
-        data = loaded
-
-mirrors = data.setdefault("mirrors", {})
-mirror = mirrors.setdefault(host, {})
-endpoints = mirror.setdefault("endpoint", [])
-if endpoint not in endpoints:
-    endpoints.append(endpoint)
-
-path.write_text(yaml.safe_dump(data, sort_keys=False))
-PY
+REGISTRY_HOST="\${REGISTRY_HOST}" SCHEME='${REGISTRY_ENDPOINT_SCHEME}' RESTART=0 \\
+  bash "${REPO_DIR}/scripts/configure-host-registry.sh"
 
 # disable: kube-proxy in cilium mode (Cilium's kubeProxyReplacement owns the
 # Service data path) plus servicelb when Cilium announces the LoadBalancer IPs
@@ -963,9 +1054,59 @@ EOF
   kubectl -n "$APP_NAMESPACE" exec "$helper" -- "$@"
 }
 
+# The address a name has in this machine's own /etc/hosts, "" when it has none.
+hosts_record_ip() {
+  awk -v name="$1" '$1 ~ /^[0-9.]+$/ {
+      for (i = 2; i <= NF; i++) { sub(/\.$/, "", $i); if ($i == name) { print $1; exit } }
+    }' /etc/hosts 2>/dev/null || true
+}
+
+# "ip=name" pairs for the advertised hosts that do NOT live on the edge address, for
+# scripts/update-root-dns-resolver.sh to pin in /etc/hosts.
+#
+# Why pin them at all when ExternalDNS publishes them: a browser is not curl. Chromium's
+# built-in resolver does not use the systemd-resolved stub or its `~zone` routing domain - it
+# queries the link's own nameservers, and by default upgrades those to a public DoH provider,
+# which answers NXDOMAIN for a zone that exists only here (verified against both Cloudflare and
+# Google). curl, dig and getent go through the stub and are fine. The hosts file is consulted by
+# both paths, so the infrastructure names live there as well as in DNS; gitlab and registry
+# already did, and the Floci names need the same treatment or the console is unreachable from a
+# browser while `curl` says it is healthy.
+#
+# Each address is read from the cluster, and from the hosts file when the phase that allocates it
+# has not run: rerunning the host config (--root-only) must not answer "no record" and thereby
+# drop a line that currently works.
+zone_host_records() {
+  local pairs="" ip
+
+  if [ "$FLOCI_ENABLED" = true ]; then
+    ip="$(kubectl -n "$FLOCI_NAMESPACE" get svc "$FLOCI_RELEASE" \
+      -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || true)"
+    if [ -z "$ip" ]; then ip="$(hosts_record_ip "$FLOCI_HOST")"; fi
+    if [ -n "$ip" ]; then pairs="$pairs $ip=$FLOCI_HOST"; fi
+
+    if [ "$FLOCI_CONSOLE_ENABLED" = true ]; then
+      # The console's address is the TLS Gateway's when it has one, and its own LoadBalancer
+      # when phase 25 has not run.
+      ip="$(kubectl -n "$FLOCI_NAMESPACE" get gateway "$FLOCI_CONSOLE_NAME" \
+        -o jsonpath='{.status.addresses[0].value}' 2>/dev/null || true)"
+      if [ -z "$ip" ]; then
+        ip="$(kubectl -n "$FLOCI_NAMESPACE" get svc "$FLOCI_CONSOLE_NAME" \
+          -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || true)"
+      fi
+      if [ -z "$ip" ]; then ip="$(hosts_record_ip "$FLOCI_CONSOLE_HOST")"; fi
+      if [ -n "$ip" ]; then pairs="$pairs $ip=$FLOCI_CONSOLE_HOST"; fi
+    fi
+  fi
+
+  printf '%s' "${pairs# }"
+}
+
 apply_root_dns() {
   local helper="example-bootstrap-host-helper"
   local script="$REPO_DIR/scripts/update-root-dns-resolver.sh"
+  local records
+  records="$(zone_host_records)"
   # gitlab/registry stay static in /etc/hosts: they are the two names the node
   # itself must resolve before (or without) the in-cluster DNS. Everything else
   # in the zone is answered by ExternalDNS over the NodePort. They point at the
@@ -977,11 +1118,15 @@ apply_root_dns() {
     "DNS_PORT=$DNS_NODE_PORT"
     "NODE_IP=$GITLAB_LB_IP"
     "HOSTS=$GITLAB_HOST $REGISTRY_HOST"
+    "RECORDS=$records"
   )
 
   if [ "$DRY" = 1 ]; then
     printf '   [dry] route %s to %s:%s and pin %s %s to %s in the host\n' \
       "$LOCAL_DOMAIN" "$NODE_IP" "$DNS_NODE_PORT" "$GITLAB_HOST" "$REGISTRY_HOST" "$GITLAB_LB_IP"
+    if [ -n "$records" ]; then
+      printf '   [dry]   plus their own records for: %s\n' "${records// /, }"
+    fi
     return 0
   fi
   if [ -n "$SUDO" ]; then
@@ -996,39 +1141,51 @@ apply_root_dns() {
   fi
 }
 
+# The host's containerd has to reach the integrated registry over the transport the registry
+# actually serves, so this is decided from the live Gateway, not from a default: plain http while
+# GitLab has no TLS listener, https plus the CA file once phase 40 has put one there.
+#
+# The two are different trust stores on purpose: importing the CA into the machine's store (phase
+# 25) makes curl and the browser verify, while containerd only reads tls.ca_file. A push that works
+# from a shell and fails from a job pod is this file missing the CA.
+apply_host_registry() {
+  local scheme="$GITLAB_SCHEME" ca=''
+  local -a env_args=()
+
+  if [ "$DRY" = 1 ]; then
+    printf '   [dry] k3s registry mirror: %s://%s%s\n' "$scheme" "$REGISTRY_HOST" \
+      "$([ "$scheme" = https ] && printf ', tls.ca_file = the CA from %s/%s' "$CERT_MANAGER_NAMESPACE" "$EDGE_TLS_CA_SECRET")"
+    return 0
+  fi
+
+  if [ "$scheme" = https ]; then
+    # The file the other machines are told to import, written now so this one has it too.
+    edge_tls_export_ca
+    ca="$(edge_tls_ca_path)"
+    [ -f "$ca" ] || die "the edge CA is not at $ca: kubectl -n $CERT_MANAGER_NAMESPACE get secret $EDGE_TLS_CA_SECRET"
+    env_args+=("CA_FILE=$ca")
+  fi
+
+  if [ -n "$SUDO" ]; then
+    "$SUDO" env "REGISTRY_HOST=$REGISTRY_HOST" "SCHEME=$scheme" "${env_args[@]}" \
+      bash "$REPO_DIR/scripts/configure-host-registry.sh" \
+      || warn "could not update the k3s registry mirror: a push to $REGISTRY_HOST may still use the wrong transport. Rerun: sudo env REGISTRY_HOST=$REGISTRY_HOST SCHEME=$scheme${ca:+ CA_FILE=$ca} bash $REPO_DIR/scripts/configure-host-registry.sh"
+    return 0
+  fi
+  root_required "point the k3s registry mirror at $REGISTRY_HOST over $scheme" || true
+  printf '   sudo env REGISTRY_HOST=%s SCHEME=%s%s bash %s/scripts/configure-host-registry.sh\n' \
+    "$REGISTRY_HOST" "$scheme" "${ca:+ CA_FILE=$ca}" "$REPO_DIR"
+  return 1
+}
+
 apply_host_config() {
   [ -n "$SUDO" ] || return 1
-  local reg="$REGISTRY_HOST"
 
-  if ! $SUDO test -f /etc/rancher/k3s/registries.yaml || ! $SUDO grep -q "$reg" /etc/rancher/k3s/registries.yaml; then
-    $SUDO mkdir -p /etc/rancher/k3s
-    $SUDO python3 - "$reg" <<'PY'
-import pathlib
-import sys
-
-host = sys.argv[1]
-path = pathlib.Path("/etc/rancher/k3s/registries.yaml")
-endpoint = f"http://{host}"
-
-try:
-    import yaml
-except ModuleNotFoundError:
-    raise SystemExit("python3-yaml is required to merge /etc/rancher/k3s/registries.yaml")
-data = {"mirrors": {}}
-if path.exists():
-    loaded = yaml.safe_load(path.read_text() or "{}") or {}
-    if isinstance(loaded, dict):
-        data = loaded
-
-mirrors = data.setdefault("mirrors", {})
-mirror = mirrors.setdefault(host, {})
-endpoints = mirror.setdefault("endpoint", [])
-if endpoint not in endpoints:
-    endpoints.append(endpoint)
-
-path.write_text(yaml.safe_dump(data, sort_keys=False))
-PY
-    $SUDO systemctl restart k3s
+  if ! $SUDO test -f /etc/rancher/k3s/registries.yaml || ! $SUDO grep -q "$REGISTRY_HOST" /etc/rancher/k3s/registries.yaml; then
+    # RESTART=0: this is k3s's first setup pass and the same run restarts the service anyway (see
+    # the host config below), and a restart here would only delay it.
+    "$SUDO" env "REGISTRY_HOST=$REGISTRY_HOST" "SCHEME=http" RESTART=0 \
+      bash "$REPO_DIR/scripts/configure-host-registry.sh"
   fi
 
   # disable: kube-proxy in cilium mode (Cilium's kubeProxyReplacement owns the
@@ -1146,7 +1303,7 @@ install_external_dns() {
     printf '   [skip] EXTERNALDNS_ENABLED=false\n'
     return 0
   fi
-  run_cmd "helm repo add external-dns '$EXTERNAL_DNS_REPO_URL'"
+  helm_repo_add external-dns "$EXTERNAL_DNS_REPO_URL"
   run_cmd "helm repo update"
   render_template "$REPO_DIR/dns/externaldns-values.yaml" "$EXTERNALDNS_VALUES_FILE" "$DNS_VARS"
   if [ "$DRY" = 1 ]; then
@@ -1213,7 +1370,7 @@ p20_local_dns() {
 ensure_edge_tls() {
   [ "$DRY" != 1 ] && { need helm; need kubectl; }
 
-  run_cmd "helm repo add '$CERT_MANAGER_REPO_NAME' '$CERT_MANAGER_REPO_URL'"
+  helm_repo_add "$CERT_MANAGER_REPO_NAME" "$CERT_MANAGER_REPO_URL"
   run_cmd "helm repo update"
   # Since 1.21 the CRDs are ordinary templates in this chart, rendered only when crds.enabled
   # asks for them (helm applies CRDs before the rest of a release, so nothing has to be
@@ -1307,6 +1464,170 @@ edge_tls_export_ca() {
   fi
 }
 
+# True when this cluster can actually sign a leaf: EDGE_TLS_ENABLED plus a running cert-manager
+# (the Certificate CRD) plus the internal ClusterIssuer phase 25 creates. Checked instead of
+# trusted, because EDGE_TLS_ENABLED=true on a machine that has not run phase 25 yet is the normal
+# state of a first install, and a manifest referencing a missing ClusterIssuer is a worse outcome
+# than serving plain http and saying so.
+edge_tls_ready() {
+  [ "$EDGE_TLS_ENABLED" = true ] || return 1
+  [ "$DRY" = 1 ] && return 0
+  kubectl get crd certificates.cert-manager.io >/dev/null 2>&1 \
+    && kubectl get clusterissuer "$EDGE_TLS_ISSUER" >/dev/null 2>&1
+}
+
+# Sign one leaf certificate for one service, in the namespace that owns the Gateway serving it,
+# and wait for cert-manager to finish it.
+#
+# Usage: edge_tls_ensure_certificate <namespace> <certificate> <secret> <common name> <san...>
+#
+# Per namespace rather than one shared Secret, because a Gateway cannot read a Secret from another
+# namespace. Same CA for all of them, so a machine imports one anchor and every host in the zone
+# verifies; the private keys stay separate, which is also what keeps them short-lived.
+edge_tls_ensure_certificate() {
+  local ns=$1 name=$2 secret=$3 cn=$4
+  shift 4
+  local dns="[$(printf '%s, ' "$@" | sed 's/, $//')]"
+  local out="$VALUES_DIR/certificate-$ns-$name.yaml"
+
+  EDGE_SVC_CERT_NAME="$name" EDGE_SVC_CERT_SECRET="$secret" EDGE_SVC_CERT_COMMON_NAME="$cn" \
+    EDGE_SVC_CERT_DNS_NAMES="$dns" \
+    render_template "$REPO_DIR/tls/50-service-certificate.yaml" "$out" "$EDGE_TLS_VARS"
+  if [ "$DRY" = 1 ]; then
+    printf '   [dry] kubectl apply -f %s (Certificate %s/%s -> secret %s, SANs %s)\n' \
+      "$out" "$ns" "$name" "$secret" "$dns"
+    return 0
+  fi
+
+  EDGE_SVC_CERT_NAME="$name" EDGE_SVC_CERT_SECRET="$secret" EDGE_SVC_CERT_COMMON_NAME="$cn" \
+    EDGE_SVC_CERT_DNS_NAMES="$dns" \
+    render_vars "$EDGE_TLS_VARS" < "$REPO_DIR/tls/50-service-certificate.yaml" \
+    | kubectl -n "$ns" apply -f - \
+    || die "could not create Certificate $ns/$name: kubectl -n $ns describe certificate $name; kubectl -n $CERT_MANAGER_NAMESPACE logs deploy/cert-manager-webhook"
+  # An unready leaf is the failure worth naming: the Gateway serves the port but has no
+  # certificate to present, and the client's message blames the connection, not cert-manager.
+  kubectl -n "$ns" wait --for=condition=Ready "certificate/$name" --timeout=3m \
+    || warn "certificate $ns/$name did not become Ready: kubectl -n $ns describe certificate $name; kubectl -n $ns describe order 2>/dev/null | tail -20"
+}
+
+# The CA certificate straight out of the cluster, on stdout. edge_tls_export_ca writes the same
+# bytes to EDGE_TLS_CA_FILE, but a consumer inside a phase should not depend on that file still
+# being there: it is a convenience copy for the other machines on the LAN.
+edge_tls_ca_pem() {
+  kubectl -n "$CERT_MANAGER_NAMESPACE" get secret "$EDGE_TLS_CA_SECRET" \
+    -o jsonpath='{.data.tls\.crt}' 2>/dev/null | base64 -d 2>/dev/null
+}
+
+# True while the edge Gateway really serves TLS for GitLab: a gitlab-web listener on protocol
+# HTTPS. That is what phase 40 creates and the only state the rest of the script has to agree
+# with, since a client that guesses the scheme gets a 301 at best.
+gitlab_tls_serving() {
+  [ "$(kubectl -n "$GITLAB_NAMESPACE" get gateway "$GITLAB_GATEWAY_NAME" \
+    -o jsonpath='{.spec.listeners[?(@.name=="gitlab-web")].protocol}' 2>/dev/null)" = HTTPS ]
+}
+
+# Re-derive the scheme and the four GitLab values that follow from it, from the live Gateway.
+# Called before every phase that talks to GitLab and before the chart values are rendered, so a
+# phase 40 rerun on a cluster that has since moved to https cannot hand GitLab an http external_url
+# with a TLS listener in front of it (the symptom is a login page that redirects forever).
+gitlab_tls_apply() { # <true|false>
+  local tls=$1 scheme=http
+  [ "$tls" = true ] && scheme=https
+
+  GITLAB_SCHEME="$scheme"
+  if [ "$tls" = true ]; then
+    GITLAB_HOSTS_HTTPS=true
+    GITLAB_GATEWAY_PROTOCOL=HTTPS
+    GITLAB_TLS_SECRET_NAME="$GITLAB_TLS_SECRET"
+    GITLAB_RUNNER_CA_SECRET="$GITLAB_RUNNER_CA_SECRET_NAME"
+  else
+    GITLAB_HOSTS_HTTPS=false
+    GITLAB_GATEWAY_PROTOCOL=HTTP
+    GITLAB_TLS_SECRET_NAME=""
+    GITLAB_RUNNER_CA_SECRET=""
+  fi
+  if [ -z "$GITLAB_URL_FIXED" ]; then
+    GITLAB_URL="$scheme://$GITLAB_HOST"
+    REGISTRY_URL="$scheme://$REGISTRY_HOST"
+  fi
+  # The chart values are rendered through envsubst, which only sees the environment.
+  export GITLAB_SCHEME GITLAB_URL REGISTRY_URL GITLAB_HOSTS_HTTPS GITLAB_GATEWAY_PROTOCOL \
+    GITLAB_TLS_SECRET_NAME GITLAB_RUNNER_CA_SECRET
+}
+
+# Re-derive the scheme, and everything that follows from it, from the live Gateway. Called before
+# every phase that talks to GitLab, so a standalone --phase=90 agrees with whatever phase 40 did
+# instead of probing port 80 of a TLS install.
+gitlab_urls_refresh() {
+  local tls=false
+  if [ "$DRY" = 1 ]; then
+    # Nothing running to read, so the config decides what the run would produce.
+    { [ "$GITLAB_TLS" = true ] || [ "$GITLAB_TLS" = auto ] && [ "$EDGE_TLS_ENABLED" = true ]; } && tls=true
+  elif gitlab_tls_serving; then
+    tls=true
+  fi
+  gitlab_tls_apply "$tls"
+}
+
+# Same idea as gitlab_urls_refresh, for the console: the Certificate phase 45 creates is the
+# evidence that it sits behind a TLS Gateway, so a standalone --phase=90 does not probe https over
+# port 80 and report a healthy console dead.
+floci_console_url_refresh() {
+  [ -z "${FLOCI_CONSOLE_URL_FIXED:-}" ] || return 0
+  if [ "$DRY" != 1 ] && [ "$FLOCI_CONSOLE_ENABLED" = true ] \
+     && kubectl -n "$FLOCI_NAMESPACE" get certificate "$FLOCI_CONSOLE_NAME" >/dev/null 2>&1; then
+    FLOCI_CONSOLE_SCHEME=https
+  fi
+  FLOCI_CONSOLE_URL="$FLOCI_CONSOLE_SCHEME://$FLOCI_CONSOLE_HOST"
+  export FLOCI_CONSOLE_SCHEME FLOCI_CONSOLE_URL
+}
+
+# curl for a host of the local zone, with the two things a bare curl gets wrong here:
+#
+# 1. Name resolution. The zone is answered by the cluster's CoreDNS through a systemd-resolved
+#    route-only domain, which a --resolve does not need and a stale /etc/hosts record would
+#    shadow. Addressing the host directly is what makes a probe measure the service rather than the
+#    resolver.
+# 2. Trust. The certificate chains to the local CA, which may not be in this machine's trust store
+#    yet (importing it is the one step that needs a password). The exported CA file verifies it
+#    properly; when that file is gone, -k. A self-signed CA on a private LAN is a working
+#    configuration here, not a security boundary, so the bootstrap must not be the thing that
+#    fails on it - the browser is the place where the anchor matters.
+edge_curl() { # [extra curl args...] <url>   (the URL may come anywhere)
+  local url="" a
+  local -a rest=()
+  for a in "$@"; do
+    if [ -z "$url" ]; then
+      case "$a" in http://*|https://*) url=$a; continue ;; esac
+    fi
+    rest+=("$a")
+  done
+  [ -n "$url" ] || die "edge_curl: no http(s) URL in: $*"
+  set -- "${rest[@]}"
+  local hp host port ip ca
+  hp="${url#*://}"; hp="${hp%%/*}"
+  host="${hp%%:*}"
+  # A URL may name its own port (FLOCI_URL does when FLOCI_PORT is not 80); otherwise the scheme
+  # decides, because that is the port curl will connect to.
+  port=""
+  case "$hp" in *:*) port="${hp#*:}"; port="${port%%[!0-9]*}" ;; esac
+  if [ -z "$port" ]; then
+    case "$url" in https://*) port=443 ;; *) port=80 ;; esac
+  fi
+  local -a curl_args=(--noproxy '*')
+  ip="$(hosts_record_ip "$host")"
+  [ -n "$ip" ] && curl_args+=("--resolve=$host:$port:$ip")
+  if [ "$port" = 443 ]; then
+    ca="$(edge_tls_ca_path)"
+    if [ -f "$ca" ]; then curl_args+=(--cacert "$ca"); else curl_args+=(-k); fi
+  fi
+  # The name matters: bash scoping is dynamic, so a `local args` here would reach
+  # into a caller that happens to build a curl body in $args (which is exactly how
+  # a `-d "$args"` POST arrives with an empty body and GitLab answers
+  # "name is missing, scopes is missing").
+  curl "${curl_args[@]}" "$@" "$url"
+}
+
 p25_edge_tls() {
   log "25 edge-tls: cert-manager + internal CA for https (opt-in)"
   if [ "$EDGE_TLS_ENABLED" != true ]; then
@@ -1320,12 +1641,18 @@ p25_edge_tls() {
       || die "no GatewayClass $EDGE_TLS_GATEWAY_CLASS: phase 25 serves certificates through a Gateway API implementation. Set EDGE_TLS_GATEWAY_CLASS to an existing one (kubectl get gatewayclass) or EDGE_TLS_ENABLED=false."
   fi
   ensure_edge_tls
+  # The CA only ends up in containerd's trust (registries.yaml tls.ca_file) through the host pass,
+  # so a cluster that already serves https for the registry gets it pointed at 443 here. On a fresh
+  # install GitLab is not installed yet, this finds no TLS listener, and phase 40 does it instead.
+  gitlab_urls_refresh
+  apply_host_registry || true
   [ "$DRY" = 1 ] && return 0
   log "Internal CA ready: ClusterIssuer $EDGE_TLS_ISSUER, CA in secret $CERT_MANAGER_NAMESPACE/$EDGE_TLS_CA_SECRET"
   printf '   Ready to use for any host in the zone: secret %s/%s holds *.%s.\n' \
     "$CERT_MANAGER_NAMESPACE" "edge-wildcard-tls" "$LOCAL_DOMAIN"
-  printf '   Nothing serves https on its own yet - a Gateway HTTPS listener referencing a\n'
-  printf '   certificate is what uses it (phase 45 does that for the Floci console).\n'
+  printf '   A Gateway HTTPS listener referencing that secret is what serves it: phase 40 does\n'
+  printf '   that for gitlab.%s and registry.%s, phase 45 for the Floci console.\n' \
+    "$LOCAL_DOMAIN" "$LOCAL_DOMAIN"
   return 0
 }
 
@@ -1514,14 +1841,10 @@ ensure_floci_console() {
   # there is no Issuer to sign a Certificate, and shipping a manifest that cannot apply is worse
   # than serving the console over plain http and saying so.
   local tls=false
-  if [ "$EDGE_TLS_ENABLED" = true ]; then
-    if [ "$DRY" = 1 ] \
-       || { kubectl get crd certificates.cert-manager.io >/dev/null 2>&1 \
-            && kubectl get clusterissuer "$EDGE_TLS_ISSUER" >/dev/null 2>&1; }; then
-      tls=true
-    elif [ "$DRY" != 1 ]; then
-      warn "EDGE_TLS_ENABLED=true but cert-manager and ClusterIssuer $EDGE_TLS_ISSUER are not both there: the console stays plain HTTP on its own LoadBalancer. Run sudo ./bootstrap.sh --phase=25 for https."
-    fi
+  if edge_tls_ready; then
+    tls=true
+  elif [ "$EDGE_TLS_ENABLED" = true ] && [ "$DRY" != 1 ]; then
+    warn "EDGE_TLS_ENABLED=true but cert-manager and ClusterIssuer $EDGE_TLS_ISSUER are not both there: the console stays plain HTTP on its own LoadBalancer. Run sudo ./bootstrap.sh --phase=25 for https."
   fi
 
   # A TLS-routed console must be a ClusterIP *without* a hostname annotation: the Gateway's
@@ -1605,7 +1928,7 @@ ensure_helm_git_plugin() {
 
 p30_external_deps() {
   log "30 external-deps: GitLab chart cache + CloudNativePG + Valkey + Garage"
-  run_cmd "helm repo add gitlab https://charts.gitlab.io"
+  helm_repo_add gitlab https://charts.gitlab.io
   run_cmd "helm repo update"
   if [ -d "$CHART_CACHE_DIR" ]; then
     log "  chart cache exists: $CHART_CACHE_DIR"
@@ -1626,13 +1949,89 @@ p30_external_deps() {
   fi
 }
 
+# Decide whether this install serves https, and put the pieces a TLS install needs in place
+# before the chart is rendered: the leaf the Gateway will reference, and the CA the Runner will
+# hand its job pods. Both have to exist first - a Gateway with an unresolvable certificateRef
+# stays not-Programmed, and a Runner whose certs Secret is missing fails to start.
+#
+# GITLAB_TLS=auto follows the cluster: https as soon as phase 25's ClusterIssuer can sign, http
+# before that, so a fresh machine's first `--phase=40` is not blocked on a phase that needs a
+# password. After phase 25, rerunning phase 40 flips the install to https by itself.
+gitlab_tls_setup() {
+  local tls=false
+  case "$GITLAB_TLS" in
+    true)
+      edge_tls_ready || die "GITLAB_TLS=true but no ClusterIssuer $EDGE_TLS_ISSUER to sign from: run sudo ./bootstrap.sh --phase=25 first"
+      tls=true ;;
+    false) tls=false ;;
+    auto)
+      if edge_tls_ready; then
+        tls=true
+      elif [ "$DRY" != 1 ]; then
+        warn "GITLAB_TLS=auto and no ClusterIssuer $EDGE_TLS_ISSUER to sign from: GitLab serves plain http. Run sudo ./bootstrap.sh --phase=25, then this phase again, for https."
+      fi ;;
+    *)  die "GITLAB_TLS=$GITLAB_TLS is not true, false or auto" ;;
+  esac
+
+  # The values file is rendered from these, so they are set before render_template, not after.
+  gitlab_tls_apply "$tls"
+
+  [ "$tls" = true ] || return 0
+
+  edge_tls_ensure_certificate "$GITLAB_NAMESPACE" "$GITLAB_TLS_CERTIFICATE" "$GITLAB_TLS_SECRET" \
+    "$GITLAB_HOST" "$GITLAB_HOST" "$REGISTRY_HOST"
+  edge_tls_runner_ca_secret
+}
+
+# The Runner's trust in a self-signed GitLab, as the Secret its chart wants.
+#
+# The key names are not cosmetic, and this one Secret serves two readers:
+#
+#  * `<gitlab host>.crt` - the Runner looks up the host it is about to talk to in
+#    its certs directory, so naming the key after the host is what makes
+#    gitlab-runner accept the certificate, and the helper containers that perform
+#    `git clone` and the artifact upload get the same CA from it.
+#    See https://docs.gitlab.com/runner/install/kubernetes.html#providing-a-custom-certificate-for-accessing-gitlab
+#  * `ca.crt` - mounted at `/etc/docker/certs.d/<registry>/` in every job pod (see
+#    gitlab/local-values.yaml), which is the only path the `docker:dind` daemon
+#    consults before pushing a built image. It wants the generic file name.
+#  * `<registry host>.crt` - the same host, named, so anything else that follows
+#    the Runner's per-host convention finds it too.
+edge_tls_runner_ca_secret() {
+  local ca
+  if [ "$DRY" = 1 ]; then
+    printf '   [dry] Secret %s/%s, keys %s.crt + %s.crt + ca.crt = the CA from %s/%s (gitlab-runner certsSecretName)\n' \
+      "$GITLAB_NAMESPACE" "$GITLAB_RUNNER_CA_SECRET" "$GITLAB_HOST" "$REGISTRY_HOST" \
+      "$CERT_MANAGER_NAMESPACE" "$EDGE_TLS_CA_SECRET"
+    return 0
+  fi
+  ca="$(edge_tls_ca_pem)"
+  [ -n "$ca" ] || die "could not read the CA from secret $CERT_MANAGER_NAMESPACE/$EDGE_TLS_CA_SECRET; run sudo ./bootstrap.sh --phase=25"
+  printf '%s\n' "$ca" \
+    | kubectl -n "$GITLAB_NAMESPACE" create secret generic "$GITLAB_RUNNER_CA_SECRET" \
+        --from-file="$GITLAB_HOST.crt=/dev/stdin" \
+        --from-file="$REGISTRY_HOST.crt=/dev/stdin" \
+        --from-file=ca.crt=/dev/stdin \
+        --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  printf '   CA for the Runner: secret %s/%s, keys %s.crt + %s.crt + ca.crt\n' \
+    "$GITLAB_NAMESPACE" "$GITLAB_RUNNER_CA_SECRET" "$GITLAB_HOST" "$REGISTRY_HOST"
+}
+
 p40_gitlab() {
-  log "40 gitlab: install GitLab chart with local HTTP + Gateway API values"
-  run_cmd "helm repo add gitlab https://charts.gitlab.io"
+  log "40 gitlab: install GitLab chart with local Gateway API values (https when the edge CA exists)"
+  helm_repo_add gitlab https://charts.gitlab.io
   run_cmd "helm repo update"
   if [ ! -f "$DEP_VALUES_FILE" ]; then
     [ "$DRY" = 1 ] || die "missing external dependency values: $DEP_VALUES_FILE; run phase 30"
     printf '   [dry] would require external dependency values from phase 30: %s\n' "$DEP_VALUES_FILE"
+  fi
+
+  if [ "$DRY" = 1 ]; then
+    # No namespace exists to hold the Certificate/Secret, so this only shows what it would do.
+    gitlab_tls_setup
+  else
+    kubectl create namespace "$GITLAB_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+    gitlab_tls_setup
   fi
 
   render_template "$REPO_DIR/gitlab/local-values.yaml" "$LOCAL_VALUES_FILE" "$VALUES_VARS"
@@ -1641,8 +2040,18 @@ p40_gitlab() {
     return 0
   fi
 
-  kubectl create namespace "$GITLAB_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
   run_cmd "'$REPO_DIR/scripts/install-gitlab-gateway-crds.sh'"
+  # An interrupted upgrade (Ctrl-C, a closed shell, a --wait that timed out) leaves the release in
+  # pending-*, and helm's only complaint next time is "another operation is in progress". The
+  # rollback is safe: it returns the release to the last finished revision, and this upgrade
+  # re-applies everything from the values files a few seconds later.
+  local state
+  state="$(helm -n "$GITLAB_NAMESPACE" status gitlab -o json 2>/dev/null \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["info"]["status"])' 2>/dev/null || true)"
+  case "$state" in
+    pending-*) die "the gitlab release is in state '$state': an earlier upgrade did not finish. Fix: helm -n $GITLAB_NAMESPACE rollback gitlab (then rerun this phase; add --revision=4 to name the last good one)" ;;
+  esac
+
   helm upgrade --install gitlab "$GITLAB_CHART" \
     --namespace "$GITLAB_NAMESPACE" \
     --version "$GITLAB_CHART_VERSION" \
@@ -1654,6 +2063,11 @@ p40_gitlab() {
 
   kubectl -n "$GITLAB_NAMESPACE" get deploy,svc,pods || true
   wait_gitlab
+  # After the install, because this is the point where the transport is known: the host's
+  # containerd has to mirror the registry over the scheme the Gateway really has, and a TLS one
+  # needs the CA in tls.ca_file.
+  gitlab_urls_refresh
+  apply_host_registry || true
 }
 
 p45_floci() {
@@ -1692,7 +2106,12 @@ p45_floci() {
     fi
   fi
   ensure_floci
-  [ "$DRY" = 1 ] && return 0
+  if [ "$DRY" = 1 ]; then
+    # Nothing was allocated in a dry run, so this only prints what it would pin, and only for
+    # names whose address already exists (the cluster's, or the hosts file's).
+    apply_root_dns
+    return 0
+  fi
   local addr
   addr="$(kubectl -n "$FLOCI_NAMESPACE" get svc -l app.kubernetes.io/name=floci \
     -o jsonpath='{.items[0].status.loadBalancer.ingress[0].ip}' 2>/dev/null)"
@@ -1711,6 +2130,12 @@ p45_floci() {
   if [ "$FLOCI_CONSOLE_ENABLED" = true ]; then
     printf '   Web console:        %s\n' "$FLOCI_CONSOLE_URL"
   fi
+  # Two more names now live in this zone, and a browser will not learn them from ExternalDNS
+  # alone: Chromium's resolver skips the systemd-resolved routing domain and asks a public DoH
+  # provider, which has never heard of it. The hosts file is read by both paths, so pin them
+  # with the addresses this phase just allocated. A failure here is a warning with a command to
+  # run, not a failed phase: the cluster is complete either way.
+  apply_root_dns || true
   return 0
 }
 
@@ -1782,7 +2207,7 @@ p50_project() {
     [ -n "$token" ] || die "project token create failed"
     tmp="$(mktemp)"
     printf 'key=GIT_PUSH_TOKEN\nvalue=%s\nmasked=true\nprotected=false\nvariable_type=env_var\n' "$token" > "$tmp"
-    curl --noproxy '*' --resolve "${GITLAB_HOST}:80:${GITLAB_LB_IP}" -sS -X POST \
+    edge_curl -sS -X POST \
       -H "PRIVATE-TOKEN: $ADMIN_PAT" \
       --data-urlencode "key=GIT_PUSH_TOKEN" \
       --data-urlencode "value=$token" \
@@ -1838,55 +2263,264 @@ p60_secrets() {
     log "  created flux-git-auth secret"
   fi
 
-  if ! kubectl -n "$APP_NAMESPACE" get secret "$IMAGE_PULL_SECRET_NAME" >/dev/null 2>&1 \
-    || ! kubectl -n "$GITLAB_NAMESPACE" get secret "$IMAGE_PULL_SECRET_NAME" >/dev/null 2>&1; then
-    [ -n "$ADMIN_PAT" ] || mkpat
-    dt="$(api POST "/projects/$pid/deploy_tokens" -d "name=$REGISTRY_DEPLOY_TOKEN_NAME&scopes[]=read_registry")"
-    username="$(jq -r '.username // empty' <<<"$dt")"
-    token="$(jq -r '.token // empty' <<<"$dt")"
-    [ -n "$username" ] && [ -n "$token" ] || die "registry deploy token create failed"
-    # Two namespaces need the same registry credentials, for different readers:
-    # $APP_NAMESPACE runs the deployed app image, and $GITLAB_NAMESPACE is where
-    # the kubernetes executor starts job pods, which is the only place the
-    # runner's image_pull_secrets= can resolve.
-    for ns in "$APP_NAMESPACE" "$GITLAB_NAMESPACE"; do
-      kubectl get namespace "$ns" >/dev/null 2>&1 \
-        || kubectl create namespace "$ns" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
-      kubectl -n "$ns" create secret docker-registry "$IMAGE_PULL_SECRET_NAME" \
-        --docker-server="$REGISTRY_HOST" \
-        --docker-username="$username" \
-        --docker-password="$token" \
-        --dry-run=client -o yaml | kubectl apply -f -
-    done
-    log "  created $IMAGE_PULL_SECRET_NAME secret in $APP_NAMESPACE and $GITLAB_NAMESPACE"
+  # Every namespace that schedules a pod pulling from $REGISTRY_HOST needs the
+  # docker-registry Secret: namespaces are not a hierarchy, so a Secret in one is
+  # invisible in another. Defaults to the two this script itself creates; add an
+  # app namespace (the GitOps tree's) here when it lives somewhere else.
+  local pull_ns="$IMAGE_PULL_SECRET_NAMESPACES"
+  [ -n "$pull_ns" ] || pull_ns="$APP_NAMESPACE $GITLAB_NAMESPACE"
+
+  local ns missing="" donor=""
+  for ns in $pull_ns; do
+    kubectl -n "$ns" get secret "$IMAGE_PULL_SECRET_NAME" >/dev/null 2>&1 || missing="$missing $ns"
+  done
+  # A namespace that already has the Secret is the source for the ones that do
+  # not. Minting a second deploy token would work, but then two tokens rotate on
+  # different schedules and the symptom of the stale one is an ImagePullBackoff.
+  for ns in $pull_ns; do
+    kubectl -n "$ns" get secret "$IMAGE_PULL_SECRET_NAME" >/dev/null 2>&1 && { donor="$ns"; break; }
+  done
+
+  if [ -n "$missing" ]; then
+    if [ -n "$donor" ]; then
+      for ns in $missing; do
+        kubectl get namespace "$ns" >/dev/null 2>&1 \
+          || kubectl create namespace "$ns" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+        kubectl -n "$donor" get secret "$IMAGE_PULL_SECRET_NAME" -o json |
+          jq --arg ns "$ns" 'del(.metadata.uid, .metadata.resourceVersion, .metadata.creationTimestamp,
+                                .metadata.managedFields, .metadata.ownerReferences, .metadata.annotations,
+                                .status) | .metadata.namespace = $ns' |
+          kubectl apply -f - >/dev/null
+      done
+      log "  copied $IMAGE_PULL_SECRET_NAME from $donor to:$missing"
+    else
+      [ -n "$ADMIN_PAT" ] || mkpat
+      dt="$(api POST "/projects/$pid/deploy_tokens" -d "name=$REGISTRY_DEPLOY_TOKEN_NAME&scopes[]=read_registry")"
+      username="$(jq -r '.username // empty' <<<"$dt")"
+      token="$(jq -r '.token // empty' <<<"$dt")"
+      [ -n "$username" ] && [ -n "$token" ] || die "registry deploy token create failed"
+      for ns in $missing; do
+        kubectl get namespace "$ns" >/dev/null 2>&1 \
+          || kubectl create namespace "$ns" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+        kubectl -n "$ns" create secret docker-registry "$IMAGE_PULL_SECRET_NAME" \
+          --docker-server="$REGISTRY_HOST" \
+          --docker-username="$username" \
+          --docker-password="$token" \
+          --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+      done
+      log "  created $IMAGE_PULL_SECRET_NAME secret in:$missing"
+    fi
   fi
 }
 
+# Helm refuses to install over an object it does not own, and the only hint is
+#   rendered manifests contain a resource that already exists: ... is missing of
+#   the annotation key "meta.helm.sh/release-name"
+# `flux install` writes exactly those objects with exactly those names, so a
+# cluster that once ran the CLI cannot take the chart without the takeover:
+# declaring the ownership helm looks for, after which the upgrade rewrites each
+# object to the chart's version. That includes the CRDs, which is the point - the
+# chart renders them as templates, so a version bump updates the schemas too,
+# unlike `flux install`, whose CRDs are applied once and then left alone.
+flux_chart_adopt_cli_install() {
+  helm -n "$FLUX_NAMESPACE" status "$FLUX_RELEASE_NAME" >/dev/null 2>&1 && return 0
+  local o crd n=0
+  for o in $(kubectl -n "$FLUX_NAMESPACE" get deploy,sa,svc,netpol,job \
+               -l app.kubernetes.io/part-of=flux -o name 2>/dev/null || true); do
+    kubectl -n "$FLUX_NAMESPACE" annotate "$o" \
+        "meta.helm.sh/release-name=$FLUX_RELEASE_NAME" \
+        "meta.helm.sh/release-namespace=$FLUX_NAMESPACE" --overwrite >/dev/null 2>&1 &&
+      kubectl -n "$FLUX_NAMESPACE" label "$o" app.kubernetes.io/managed-by=Helm --overwrite >/dev/null 2>&1 &&
+      n=$((n + 1))
+  done
+  # The CRDs are cluster-scoped and carry the same part-of label.
+  for crd in $(kubectl get crd -l app.kubernetes.io/part-of=flux -o name 2>/dev/null || true); do
+    kubectl annotate "$crd" "meta.helm.sh/release-name=$FLUX_RELEASE_NAME" \
+        "meta.helm.sh/release-namespace=$FLUX_NAMESPACE" --overwrite >/dev/null 2>&1 &&
+      kubectl label "$crd" app.kubernetes.io/managed-by=Helm --overwrite >/dev/null 2>&1 &&
+      n=$((n + 1))
+  done
+  [ "$n" = 0 ] || log "  adopted $n object(s) left by the Flux CLI into release $FLUX_RELEASE_NAME"
+}
+
+# The CA as a PEM file, for the `--from-file=` flags. Non-zero when there is no CA,
+# which is normal for a plain-http GitLab and needs no trust anywhere.
+edge_ca_to_file() {
+  local pem
+  pem="$(edge_tls_ca_pem || true)"
+  [ -n "$pem" ] || return 1
+  printf '%s\n' "$pem" > "$1"
+}
+
+# The ImageRepository's `certSecretRef` reads the CA from the key `caFile`, and the
+# Secret phase 25 wrote is a tls.crt/tls.key pair, which no Flux source reads. So
+# the CA is repackaged next to the controllers. Re-applying is what rotates it: a
+# renewed CA lands here on the next phase 70 run.
+#
+# A GitRepository takes the CA differently - it has no certSecretRef at all, only
+# `secretRef`, and the CA rides inside that same auth Secret as `ca.crt` (see
+# flux_gitops_auth). Writing `certSecretRef` on a GitRepository is refused by the
+# API with `strict decoding error: unknown field "spec.certSecretRef"`, so the two
+# kinds must not be templated from one block.
+flux_edge_ca_secret() {
+  local f
+  f="$(mktemp)"
+  if ! edge_ca_to_file "$f"; then
+    rm -f "$f"
+    warn "no internal CA found: sources of an https GitLab will fail to verify it. Run phase 25, then 70."
+    return 0
+  fi
+  kubectl -n "$FLUX_NAMESPACE" create secret generic "$EDGE_CA_SECRET_NAME" \
+    --from-file=caFile="$f" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  rm -f "$f"
+  log "  $EDGE_CA_SECRET_NAME (key caFile, for certSecretRef) in $FLUX_NAMESPACE"
+}
+
+# A GitRepository has no certSecretRef: over https it reads the CA from the `ca.crt`
+# key of the very same secretRef that carries the credentials, so credentials and
+# trust ride in one Secret. Written with `create secret generic | apply` rather than
+# a YAML heredoc so a token containing a quote or a newline cannot break the parse.
+flux_gitops_secret_write() {
+  local user="$1" pass="$2" ca="$3"
+  local -a src=(--from-literal=username="$user" --from-literal=password="$pass")
+  [ -n "$ca" ] && src+=(--from-file=ca.crt="$ca")
+  kubectl -n "$FLUX_NAMESPACE" create secret generic "$GITLAB_AUTH_SECRET" \
+    "${src[@]}" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+}
+
+# A tag bump is a commit, so the token behind the GitRepository has to write. Two
+# details cost hours to guess: a deploy token cannot push to a protected branch,
+# and a token below Maintainer cannot either, because `main` is protected at
+# Maintainer by default. So: project access token, write_repository, access_level
+# 40 (Maintainer). For Git over https such a token authenticates as its own name.
+flux_gitops_auth() {
+  local user pass ca f
+  f="$(mktemp)"
+  ca=""
+  edge_ca_to_file "$f" && ca="$f" || rm -f "$f"
+
+  if kubectl -n "$FLUX_NAMESPACE" get secret "$GITLAB_AUTH_SECRET" >/dev/null 2>&1; then
+    # GitLab never shows a token twice, but the Secret that holds it can be read,
+    # so an existing Secret is kept and only the CA is refreshed. That is what a
+    # phase 25 rerun needs (it rotates the CA), and minting a second token would
+    # strand the first as an orphan nobody can revoke from here.
+    user="$(kubectl -n "$FLUX_NAMESPACE" get secret "$GITLAB_AUTH_SECRET" -o jsonpath='{.data.username}' 2>/dev/null | base64 -d 2>/dev/null || true)"
+    pass="$(kubectl -n "$FLUX_NAMESPACE" get secret "$GITLAB_AUTH_SECRET" -o jsonpath='{.data.password}' 2>/dev/null | base64 -d 2>/dev/null || true)"
+    if [ -n "$user" ] && [ -n "$pass" ]; then
+      flux_gitops_secret_write "$user" "$pass" "$ca"
+      log "  $GITLAB_AUTH_SECRET kept, CA refreshed"
+    else
+      warn "  $GITLAB_AUTH_SECRET has no username/password keys: left untouched"
+    fi
+    [ -n "$ca" ] && rm -f "$ca"
+    return 0
+  fi
+  if [ "$DRY" = 1 ]; then
+    printf '   [dry] project access token %s in %s/%s -> secret %s\n' \
+      "$GITOPS_TOKEN_NAME" "$PROJECT_NAMESPACE" "$GITOPS_PROJECT_NAME" "$GITLAB_AUTH_SECRET"
+    [ -n "$ca" ] && rm -f "$ca"
+    return 0
+  fi
+  [ -n "$ADMIN_PAT" ] || mkpat
+
+  local encoded ns_json nid nkind pid resp token expires token_args
+  encoded="${PROJECT_NAMESPACE//\//%2F}"
+  ns_json="$(api GET "/namespaces/$encoded")"
+  nid="$(jq -r '.id // empty' <<<"$ns_json")"
+  nkind="$(jq -r '.kind // "group"' <<<"$ns_json")"
+  [ -n "$nid" ] || die "namespace $PROJECT_NAMESPACE not found in GitLab: run phase 50 first"
+  pid="$(api GET "/${nkind}s/$nid/projects?search=$GITOPS_PROJECT_NAME&per_page=100" |
+    jq -r --arg p "$PROJECT_NAMESPACE/$GITOPS_PROJECT_NAME" '.[] | select(.path_with_namespace == $p) | .id' 2>/dev/null |
+    head -1)"
+  if [ -z "$pid" ]; then
+    resp="$(api POST /projects -d "name=$GITOPS_PROJECT_NAME&path=$GITOPS_PROJECT_NAME&namespace_id=$nid&visibility=private&default_branch=$GIT_BRANCH")"
+    pid="$(jq -r '.id // empty' <<<"$resp" 2>/dev/null)"
+    [ -n "$pid" ] || die "cannot create $PROJECT_NAMESPACE/$GITOPS_PROJECT_NAME: $(jq -c '.message // .' <<<"$resp" 2>/dev/null)"
+    log "  created $PROJECT_NAMESPACE/$GITOPS_PROJECT_NAME id=$pid - push the GitOps tree to it"
+  fi
+
+  expires="$(date -d '+1 year' +%F 2>/dev/null || true)"
+  token_args="name=$GITOPS_TOKEN_NAME&scopes[]=write_repository&access_level=40"
+  [ -n "$expires" ] && token_args+="&expires_at=$expires"
+  # A token name is unique per project and the secret is unreadable after
+  # creation, so a token whose Secret was deleted is an orphan that blocks this
+  # create forever. Revoking it is the only repair, and it is safe: nothing can
+  # still be holding a token whose Secret is gone.
+  local uid
+  for uid in $(api GET "/projects/$pid/access_tokens" |
+                 jq -r --arg n "$GITOPS_TOKEN_NAME" '.[] | select(.name == $n and .revoked != true) | .user_id' 2>/dev/null); do
+    api DELETE "/projects/$pid/access_tokens/$uid" >/dev/null &&
+      log "  revoked orphan token $GITOPS_TOKEN_NAME (user id $uid)"
+  done
+  resp="$(api POST "/projects/$pid/access_tokens" -d "$token_args")"
+  token="$(jq -r '.token // empty' <<<"$resp" 2>/dev/null)"
+  [ -n "$token" ] || die "project access token create failed: $(jq -c '.message // .' <<<"$resp" 2>/dev/null)"
+  flux_gitops_secret_write "$GITOPS_TOKEN_NAME" "$token" "$ca"
+  [ -n "$ca" ] && rm -f "$ca"
+  log "  $GITLAB_AUTH_SECRET (write_repository, Maintainer) in $FLUX_NAMESPACE"
+}
+
 p70_flux() {
-  log "70 flux: install controllers and prepare GitOps secrets"
+  log "70 flux: install the controllers from the chart and start the GitOps sync"
   if [ "$FLUX_INSTALL" != "true" ]; then
     printf '   [skip] FLUX_INSTALL=false\n'
     return 0
   fi
-  need flux
+  need helm
+  gitlab_urls_refresh
+  # GITLAB_SCHEME, not GITLAB_URL: a pinned GITLAB_URL (config.env may set one) is
+  # deliberately left alone by gitlab_tls_apply, and a pinned http:// would hand
+  # the sync an http clone URL that only works because GitLab redirects - go-git
+  # follows redirects, the Runner's helper containers are less reliable about it.
+  [ -n "$GITOPS_REPO_URL" ] || GITOPS_REPO_URL="$GITLAB_SCHEME://$GITLAB_HOST/${PROJECT_NAMESPACE}/${GITOPS_PROJECT_NAME}.git"
+  local values_file="$FLUX_VALUES_FILE"
+  case "$values_file" in /*) ;; *) values_file="$REPO_DIR/$values_file" ;; esac
+
   if [ "$DRY" = 1 ]; then
-    printf '   [dry] install/update Flux source and kustomize controllers\n'
+    printf '   [dry] helm upgrade --install %s %s --version %s -n %s -f %s\n' \
+      "$FLUX_RELEASE_NAME" "$FLUX_CHART" "$FLUX_CHART_VERSION" "$FLUX_NAMESPACE" "$values_file"
+    printf '   [dry] kubectl apply -f %s (repo %s path %s)\n' "$GITOPS_SYNC_FILE" "$GITOPS_REPO_URL" "$GITOPS_PATH"
+    flux_gitops_auth
     return 0
   fi
+
   kubectl create namespace "$FLUX_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
-  # flux reads KUBECONFIG but ignores KUBECTL_CONTEXT: name the context so it
-  # installs into the cluster this run pinned, not the file's current one.
-  # The separating space belongs INSIDE ctx_flag: the call below interpolates it
-  # straight after a quoted value (`'$FLUX_NAMESPACE'${ctx_flag}`), and without a
-  # leading space the shell fuses the two into one token - flux then gets
-  # `--namespace flux-system--context` plus a bare `k3s-local`, which cobra reports as
-  # the misleading `unknown command "k3s-local" for "flux install"`.
-  local ctx_flag=""
-  [ -n "$KUBE_RUN_CONTEXT" ] && ctx_flag=" --context '$KUBE_RUN_CONTEXT'"
-  kubectl -n "$FLUX_NAMESPACE" get deployment source-controller >/dev/null 2>&1 \
-    || run_cmd "flux install --components=source-controller,kustomize-controller --namespace '$FLUX_NAMESPACE'${ctx_flag}"
-  kubectl -n "$FLUX_NAMESPACE" rollout status deployment/source-controller --timeout=5m
-  kubectl -n "$FLUX_NAMESPACE" rollout status deployment/kustomize-controller --timeout=5m
+  flux_chart_adopt_cli_install
+  flux_edge_ca_secret
+  flux_gitops_auth
+
+  # No --atomic: a rolled-back install would delete the CRDs, and with them any
+  # Flux custom resource someone had already written, which is a far worse
+  # outcome than a failed release that can be inspected and retried.
+  run_cmd "helm upgrade --install '$FLUX_RELEASE_NAME' '$FLUX_CHART' --version '$FLUX_CHART_VERSION' \
+    --namespace '$FLUX_NAMESPACE' --create-namespace -f '$values_file' --timeout 15m --wait" \
+    || die "flux chart install failed: helm -n $FLUX_NAMESPACE history $FLUX_RELEASE_NAME, and helm -n $FLUX_NAMESPACE get notes $FLUX_RELEASE_NAME"
+
+  # The sync objects are the one thing the sync cannot create for itself.
+  #
+  # export is not optional here: render_template renders with envsubst, which is a
+  # separate process and only sees the environment. A variable set earlier in this
+  # function without exporting it renders as an empty string, and the API answers
+  # the resulting object with `spec.url: Required value` - which looks like a broken
+  # template rather than a missing export.
+  export GITOPS_REPO_URL GITLAB_AUTH_SECRET GITOPS_PATH
+  render_template "$REPO_DIR/flux/gotk-sync.yaml" "$GITOPS_SYNC_FILE" \
+    "FLUX_NAMESPACE GITOPS_REPO_URL GIT_BRANCH GITOPS_PATH GITLAB_AUTH_SECRET"
+  kubectl apply -f "$GITOPS_SYNC_FILE" >/dev/null ||
+    die "applying the sync objects failed: kubectl -n $FLUX_NAMESPACE get gitrepository,kustomization -o yaml"
+  log "  sync: $GITOPS_REPO_URL ($GIT_BRANCH) -> $GITOPS_PATH"
+
+  local c
+  for c in source-controller kustomize-controller helm-controller \
+           image-reflector-controller image-automation-controller; do
+    kubectl -n "$FLUX_NAMESPACE" rollout status "deployment/$c" --timeout=5m >/dev/null \
+      || warn "  $c did not finish rolling out; kubectl -n $FLUX_NAMESPACE describe deployment/$c"
+  done
+  # The first reconcile has nothing to read until the GitOps repository has a
+  # commit, and that is the operator's push, not a failure here.
+  kubectl -n "$FLUX_NAMESPACE" get gitrepository flux-system \
+    -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}{"\n"}{end}' 2>/dev/null \
+    | sed 's/^/  flux-system: /' || true
 }
 
 p80_push() {
@@ -1975,10 +2609,34 @@ p90_verify() {
   kubectl get gatewayclass 2>/dev/null || true
   kubectl -n "$GITLAB_NAMESPACE" get gateway 2>/dev/null || true
   kubectl -n "$GITLAB_NAMESPACE" get svc -l io.cilium.gateway/owning-gateway -o wide 2>/dev/null || true
-  curl --noproxy '*' --resolve "${GITLAB_HOST}:80:${GITLAB_LB_IP}" -fsS "${GITLAB_URL}/-/readiness" >/dev/null
+  edge_curl "${GITLAB_URL}/-/readiness" -fsS >/dev/null
+
+  # What the listeners actually are, because the scheme in the summary line below is only true if
+  # the Gateway has a TLS listener to match. `redirect` is the 301 the chart adds when
+  # gatewayApi.httpToHttpsRedirect is on: an http:// bookmark is only a working bookmark then.
+  if [ "$GITLAB_SCHEME" = https ]; then
+    log "  GitLab over https: leaf $(kubectl -n "$GITLAB_NAMESPACE" get gateway "$GITLAB_GATEWAY_NAME" \
+      -o jsonpath='{.spec.listeners[?(@.name=="gitlab-web")].tls.certificateRefs[0].name}' 2>/dev/null || echo '?'), issued by $EDGE_TLS_ISSUER"
+    kubectl -n "$GITLAB_NAMESPACE" get certificate "$GITLAB_TLS_CERTIFICATE" 2>/dev/null || true
+    # The runner's own trust, and the job pods': without this Secret every pipeline fails at
+    # "Cloning repository" with x509, which looks like a GitLab problem and is a trust problem.
+    kubectl -n "$GITLAB_NAMESPACE" get secret "$GITLAB_RUNNER_CA_SECRET" >/dev/null 2>&1 \
+      || warn "no $GITLAB_RUNNER_CA_SECRET in $GITLAB_NAMESPACE: the Runner does not trust $GITLAB_HOST, so jobs fail to clone. Rerun phase 40."
+    edge_curl "http://$GITLAB_HOST/-/readiness" -fsS -o /dev/null 2>/dev/null \
+      && warn "$GITLAB_HOST answers on plain http too: gatewayApi.httpToHttpsRedirect did not take effect (kubectl -n $GITLAB_NAMESPACE get httproute)"
+  fi
   kubectl -n "$GITLAB_NAMESPACE" get deploy gitlab-gitlab-runner || true
   if [ "$FLUX_INSTALL" = "true" ]; then
-    kubectl -n "$FLUX_NAMESPACE" get deployment source-controller kustomize-controller || true
+    # By label, not by name: the chart's controller set is a values file away
+    # from this list, and a hard-coded pair silently hides a missing one.
+    kubectl -n "$FLUX_NAMESPACE" get deployment -l app.kubernetes.io/part-of=flux || true
+    helm -n "$FLUX_NAMESPACE" status "$FLUX_RELEASE_NAME" 2>/dev/null | head -4 ||
+      log "  WARN: Flux is not helm release $FLUX_RELEASE_NAME: rerun phase 70"
+    kubectl -n "$FLUX_NAMESPACE" get gitrepository,kustomization 2>/dev/null || true
+    # Ready with a reason that is not GitOperationSucceed means the tree was read
+    # but did not apply, and the message only lives in the status.
+    kubectl -n "$FLUX_NAMESPACE" get kustomization flux-system -o jsonpath='{.status.conditions[0].message}{"\n"}' 2>/dev/null |
+      sed 's/^/  flux-system: /' || true
   fi
   kubectl -n "$APP_NAMESPACE" get secret "$IMAGE_PULL_SECRET_NAME" || true
   # The kubernetes executor reads image_pull_secrets from its own namespace, so
@@ -1990,15 +2648,15 @@ p90_verify() {
     kubectl -n "$FLOCI_NAMESPACE" get svc -l app.kubernetes.io/name=floci -o wide 2>/dev/null || true
     # Asked from here, so it proves both halves at once: the zone name resolves and the
     # LoadBalancer address answers. The chart's own liveness probe uses the same path.
-    curl --noproxy '*' -fsS --max-time 10 -o /dev/null "${FLOCI_URL}/_floci/health" \
+    edge_curl "${FLOCI_URL}/_floci/health" -fsS --max-time 10 -o /dev/null \
       || warn "Floci did not answer ${FLOCI_URL}/_floci/health: is the A record published? kubectl -n $FLOCI_NAMESPACE get events; kubectl -n $FLOCI_NAMESPACE logs -l app.kubernetes.io/name=floci"
     if [ "$FLOCI_CONSOLE_ENABLED" = true ]; then
       log "  Floci console: $FLOCI_CONSOLE_URL"
       # /api/health is the Console Contract's endpoint, so this checks the console and, through
-      # it, that the console can still reach Floci. With phase 25 the certificate is verified
-      # against the host's trust store, which is exactly what a browser will do (and the reason
-      # `-k` is not used here).
-      curl --noproxy '*' -fsS --max-time 10 -o /dev/null "${FLOCI_CONSOLE_URL}/api/health" \
+      # it, that the console can still reach Floci. edge_curl verifies the certificate against the
+      # exported CA when this machine has it, and only falls back to -k when it does not - a
+      # machine that imported the CA is checked the way a browser would check it.
+      edge_curl "${FLOCI_CONSOLE_URL}/api/health" -fsS --max-time 10 -o /dev/null \
         || warn "the console did not answer ${FLOCI_CONSOLE_URL}/api/health: kubectl -n $FLOCI_NAMESPACE logs deploy/$FLOCI_CONSOLE_NAME; kubectl -n $FLOCI_NAMESPACE get gateway,httproute,certificate $FLOCI_CONSOLE_NAME. If curl says unable to get local issuer certificate, the CA is not trusted here yet: sudo scripts/trust-edge-ca.sh"
     fi
   fi
@@ -2150,6 +2808,14 @@ for phase in "${PHASES[@]}"; do
   id="${phase%%:*}"
   [ -n "$ONLY" ] && { [ "$id" = "$ONLY" ] || continue; }
   [ -n "$FROM" ] && { [ "$id" -ge "$FROM" ] 2>/dev/null || continue; }
+  # Phases that talk to GitLab derive its scheme from the live Gateway first: a standalone
+  # --phase=90 on a cluster phase 40 moved to https must not probe it over port 80, and a
+  # GITLAB_URL with a hardcoded scheme in config.env would be silently wrong.
+  # Phase 40 is not in this list: it decides the scheme for the run (gitlab_tls_setup).
+  if [ "$id" -ge 45 ] 2>/dev/null && [ "$DRY" != 1 ]; then
+    gitlab_urls_refresh
+    floci_console_url_refresh
+  fi
   case "$phase" in
     10:*) p10_k3s_prep ;;
     15:*) p15_cilium ;;

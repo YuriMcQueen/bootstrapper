@@ -1,8 +1,14 @@
+# Rendered by bootstrap.sh (phase 40) from config.env plus three derived values it computes at
+# run time: GITLAB_HOSTS_HTTPS, GITLAB_GATEWAY_PROTOCOL, GITLAB_TLS_SECRET_NAME and
+# GITLAB_RUNNER_CA_SECRET. Do not hand-edit the rendered copy in .bootstrap-values/.
 global:
   edition: ce
   hosts:
     domain: ${LOCAL_DOMAIN}
-    https: false
+    # https://gitlab.<zone> when the edge CA is available (phase 25 has run): this is what makes
+    # GitLab build https URLs into everything a client sees - the login redirect, CI_JOB_URL,
+    # clone URLs, the registry's login hint. With false the whole install is plain http.
+    https: ${GITLAB_HOSTS_HTTPS}
     # Address clients actually reach GitLab on: the Cilium L2 pool IP in cilium
     # mode (see GATEWAY_LB_IP), the node IP when k3s ServiceLB still owns
     # LoadBalancer Services. Must match the Gateway address below.
@@ -19,7 +25,13 @@ global:
     installEnvoy: ${GATEWAY_INSTALL_ENVOY}
     configureEnvoy: ${GATEWAY_CONFIGURE_ENVOY}
     configureCertmanager: false
-    httpToHttpsRedirect: false
+    # Adds the http-default listener (port 80) plus a 301-to-https HTTPRoute, so an
+    # http://gitlab.<zone> bookmark keeps working by hopping to https. Only meaningful with
+    # hosts.https: true; with false the chart renders no redirect route at all.
+    httpToHttpsRedirect: ${GITLAB_HTTP_REDIRECT}
+    # Left false on purpose: this is TLS terminated *by the Gateway*, with a certificate it owns,
+    # not TLS terminated by a load balancer in front of it. With true the chart would serve plain
+    # HTTP on 443 and inject X-Forwarded-Proto itself.
     externalTlsTermination: false
   appConfig:
     enableUsagePing: false
@@ -31,6 +43,13 @@ global:
   pages:
     enabled: false
   registry:
+    # The integrated registry keeps serving plain HTTP on its pod-network port and the Gateway
+    # terminates TLS for registry.<zone> in front of it: that is the shape GitLab documents for
+    # "TLS at the load balancer", and it means GitLab's own containers (Rails, sidekiq, toolbox)
+    # never have to trust this CA to talk to the registry - only clients outside the cluster do,
+    # and those are the ones that imported the CA anyway. Enabling global.registry.tls instead
+    # would make the registry serve TLS on 5443 and turn every internal hop into a client that
+    # needs the anchor.
     tls:
       enabled: false
     api:
@@ -74,7 +93,18 @@ gatewayApiResources:
     addresses:
       - type: IPAddress
         value: "${GITLAB_LB_IP}"
-    protocol: HTTP
+    # TLS is terminated here, by the Gateway, from a certificate cert-manager owns: HTTPS makes
+    # the chart put a 443 listener with a certificateRef on every HTTP listener it renders
+    # (gitlab-web, registry-web), and the gitlab-ssh listener stays TCP 2222 regardless.
+    # HTTP keeps the port-80-only install of GITLAB_TLS=false.
+    protocol: ${GITLAB_GATEWAY_PROTOCOL}
+    tls:
+      # One Secret for every TLS listener, which is what a zone certificate is for. The chart
+      # substitutes it into each listener's certificateRefs, so there is a single place to point
+      # at a different leaf. It must live in this release's namespace - a Gateway cannot read a
+      # Secret from another one - which is why phase 40 signs a leaf here instead of reusing the
+      # wildcard in cert-manager/.
+      secretName: ${GITLAB_TLS_SECRET_NAME}
   # HTTP-only mode: Envoy Gateway rejects the chart's section-scoped
   # ClientTrafficPolicies when listeners share port 80, so escaped-slash
   # handling must be set gateway-wide. Without KeepUnchanged, /api/v4
@@ -88,6 +118,16 @@ gatewayApiResources:
 
 gitlab-runner:
   install: ${GITLAB_RUNNER_INSTALL}
+  # The runner's own trust in GitLab, and through it the job pods' trust: the chart mounts this
+  # Secret as /home/gitlab-runner/.gitlab-runner/certs/<key>, and a key named after the GitLab
+  # host is what makes the Runner treat that host's certificate as known - it then hands the same
+  # CA to its helper containers, which is what performs `git clone` and the artifact upload.
+  # Without it every pipeline dies at "Cloning repository" with
+  # `SSL certificate problem: unable to get local issuer certificate`.
+  # Empty when GitLab serves plain HTTP. Phase 40 creates the Secret from the CA certificate in
+  # the internal-ca Secret of the cert-manager namespace.
+  # ref: https://docs.gitlab.com/runner/install/kubernetes.html#providing-a-custom-certificate-for-accessing-gitlab
+  certsSecretName: ${GITLAB_RUNNER_CA_SECRET}
   concurrent: ${GITLAB_RUNNER_CONCURRENT}
   rbac:
     create: true
@@ -98,15 +138,38 @@ gitlab-runner:
           namespace = "{{ default .Release.Namespace .Values.runners.jobNamespace }}"
           image = "alpine:3.21"
           # A `services: [docker:dind]` job only starts when the job pod is
-          # privileged (the dind daemon needs a writable /proc), so the default
-          # stays false and only pipelines that build images flip it.
+          # privileged (the dind daemon needs a writable /proc). See
+          # GITLAB_RUNNER_PRIVILEGED: true is what makes `docker build` usable
+          # in CI, false closes the cluster and forces a daemonless builder.
           privileged = ${GITLAB_RUNNER_PRIVILEGED}
           # image_pull_secrets resolves in the namespace the JOB POD runs in -
           # this release's namespace, not the app namespace - so a job pulling
           # $CI_REGISTRY_IMAGE back out of $REGISTRY_HOST stays ImagePullBackOff
-          # unless phase 60 mirrors the secret here too.
-          image_pull_secrets = "${IMAGE_PULL_SECRET_NAME}"
+          # unless phase 60 mirrors the secret here too. A TOML array, not a string:
+          # the Runner decodes it as []string, and a bare string fails the whole
+          # config merge at start (`toml: ... value has type string; destination has
+          # type slice`), so the Runner sits in its registration loop and the pods
+          # never become Ready - which helm --wait reports as a hang.
+          image_pull_secrets = ["${IMAGE_PULL_SECRET_NAME}"]
           # Requests so concurrent builds cannot be packed on top of GitLab's
           # own pods; no limits, a big build should be able to burst.
           cpu_request = "250m"
           memory_request = "1Gi"
+          # Trust for the `docker:dind` daemon, which is the thing that pushes a
+          # built image and so the thing that has to verify $REGISTRY_HOST's
+          # certificate. That certificate has to be in the *daemon's* filesystem,
+          # not the job container's, and dockerd only ever looks in
+          # /etc/docker/certs.d/<registry>/ca.crt. Volumes declared here are also
+          # mounted for service containers, which is what makes this reach dind;
+          # `secret_items` renames the key to the file name dockerd expects.
+          # Guarded by certsSecretName because the Runner is only given a CA
+          # Secret when GitLab serves https.
+          # ref: https://docs.gitlab.com/runner/executors/kubernetes/#mount-volumes-on-service-containers
+          {{- if .Values.certsSecretName }}
+          [[runners.kubernetes.volumes.secret]]
+            name = {{ .Values.certsSecretName | quote }}
+            mount_path = "/etc/docker/certs.d/${REGISTRY_HOST}"
+            read_only = true
+            [runners.kubernetes.volumes.secret.secret_items]
+              "ca.crt" = "ca.crt"
+          {{- end }}
